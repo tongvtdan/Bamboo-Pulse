@@ -85,6 +85,12 @@ bash script/render_status_images.sh
 
 The renderer uses the app's artwork and labels with fixed sample states, no animation, and a matching underline. It does not connect to a live feed or read chat data.
 
+Run the standalone feed's observer-health regression tests directly from source, without a staged payload:
+
+```sh
+python3 -B -m unittest discover -s Runtime/pulse-runtime/unit_tests
+```
+
 For packaged runtime tests, set `PULSE_TEST_PAYLOAD` to a new staging path and use the pinned interpreter archive downloaded in the Quick Start. Use Python 3.10 or newer to run the packager. The tests use disposable homes and sockets; desktop forwarding requires the supported Codex executable.
 
 ```sh
@@ -110,7 +116,7 @@ See the [contributor workflow](WORKFLOW.md), [behavior and architecture](SPEC.md
 | No sessions after enabling hooks | Quit and reopen **both ChatGPT and Bamboo Pulse**, then start a new local Codex task. Confirm the seven Bamboo Pulse hooks are enabled. |
 | DEMO badge or sample sessions | Quit Preview and open the packaged app from Applications. Preview does not monitor real chats or open them. |
 | Connection unavailable | Confirm setup completed and both apps were restarted after enabling hooks. Check the monitoring message in Pulse Settings. |
-| No sessions observed | This can be a valid empty snapshot. Send a new task in a local Codex chat and check again. |
+| No sessions observed | This can be a valid empty snapshot. If a chat is waiting for an answer, check the monitoring source and follow the [observer-health guidance](docs/observer-health.md). |
 | Updates paused or Unknown | Generate new local activity. Pulse retries automatically; inspect its monitoring message if updates do not resume. |
 | No notification | Enable **Notify when a session needs you** in Pulse Settings, allow notifications in macOS, check Focus, and use **Send test notification**. Preview disables notifications. |
 | Selecting a session does not open its chat | Open the Codex desktop app once to register it with macOS, then try a fresh observed session. |

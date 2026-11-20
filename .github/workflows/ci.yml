@@ -7,6 +7,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - run: python3 -B -m unittest discover -s Runtime/pulse-runtime/unit_tests
       - run: swift test
       - run: ./script/build_and_run.sh --preview --test
       - run: ./script/build_and_run.sh --live --test
