@@ -113,7 +113,7 @@ struct SessionNavigationTests {
     }
 
     @Test func geminiClicksUseLatestBoundTargetAndRespectPreviewExpiryAndRepeatedClicks() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let chat = "11111111-1111-4111-8111-111111111111"
         func observe(model: String = "gemini-4-hydrogen-medium", at ms: Double = 100000) throws {
             let data = try JSONSerialization.data(withJSONObject: ["conversationId": chat, "modelName": model,

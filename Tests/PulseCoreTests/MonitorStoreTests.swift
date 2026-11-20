@@ -5,7 +5,7 @@ import Testing
 @MainActor
 struct MonitorStoreTests {
     @Test func neverSubstitutesSamplesOnLoss() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         #expect(store.sessions.isEmpty)
         store.receive(try data(), at: time(), epoch: 0)
         #expect(store.workingCount == 1)
@@ -32,7 +32,7 @@ struct MonitorStoreTests {
     }
 
     @Test func expiresIndividualRowsAndWholeObservation() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row(remaining: 300)])), at: time(100), epoch: 0)
         #expect(store.workingCount == 1)
         store.refresh(at: time(300))
@@ -45,7 +45,7 @@ struct MonitorStoreTests {
 
     @Test func rejectsExpiredAndFuturePackets() throws {
         for delta in [-1.0, 2000.0] {
-            let store = MonitorStore()
+            let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
             store.receive(try data(), at: time(delta), epoch: 0)
             #expect(store.health == .stale)
             #expect(store.sessions.isEmpty)
@@ -53,7 +53,7 @@ struct MonitorStoreTests {
     }
 
     @Test func rejectsSequenceAndTimestampRegressionAndRecoversOnlyOnNewEvidence() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(sequence: 2)), at: time(), epoch: 0)
         for sequence in [2, 1] {
             store.receive(try data(packet(sequence: sequence)), at: time(10), epoch: 0)
@@ -68,7 +68,7 @@ struct MonitorStoreTests {
     }
 
     @Test func retiredGenerationCannotReviveAfterLoss() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(), at: time(), epoch: 0)
         store.receive(try data(packet(generation: String(repeating: "c", count: 32))), at: time(10), epoch: 0)
         #expect(store.health == .monitoring)
@@ -79,7 +79,7 @@ struct MonitorStoreTests {
     }
 
     @Test func generationRetirementBudgetFailsClosed() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         for index in 0..<33 {
             let generation = String(format: "%032x", index)
             store.receive(try data(packet(generation: generation)), at: time(), epoch: 0)
@@ -92,19 +92,19 @@ struct MonitorStoreTests {
 
     @Test func clockRegressionAndSleepElapsedFailClosed() throws {
         for regressed in [MonitorTime(wallMS: 99999, continuousMS: 501), MonitorTime(wallMS: 100001, continuousMS: 499)] {
-            let store = MonitorStore()
+            let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
             store.receive(try data(), at: time(), epoch: 0)
             store.refresh(at: regressed)
             #expect(store.health == .stale)
         }
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(), at: time(), epoch: 0)
         store.refresh(at: MonitorTime(wallMS: 100010, continuousMS: 3000))
         #expect(store.health == .stale)
     }
 
     @Test func epochRejectsLateResponsesWithoutResettingSequence() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let old = store.beginEpoch()
         store.receive(try data(packet(sequence: 2)), at: time(), epoch: old)
         let current = store.beginEpoch()
@@ -117,7 +117,7 @@ struct MonitorStoreTests {
     }
 
     @Test func unavailableAndEmptyAreDifferent() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [])), at: time(), epoch: 0)
         #expect(store.summary == "No sessions observed")
         var unavailable = packet(sequence: 2, rows: []); unavailable["monitoring_available"] = false
@@ -137,7 +137,7 @@ struct StatusDurationTests {
     }
 
     @Test func sameStateEventsAndRefreshesKeepOriginalStartBeyondEventAgeLimit() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         for second in 0...145 {
             try receive(store, at: second * 1000, sequence: second + 1)
             store.refresh(at: time(Double(second * 1000 + 100)))
@@ -147,7 +147,7 @@ struct StatusDurationTests {
     }
 
     @Test func explicitTransitionsStartNewObservedEpisodes() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1)
         try receive(store, at: 1000, sequence: 2, state: "NEEDS_ATTENTION")
         let start = store.sessions[0].statusTiming?.startedContinuousMS
@@ -162,7 +162,7 @@ struct StatusDurationTests {
     }
 
     @Test func sameNamesAndAliasChangesDoNotConflateSessionTimers() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let second = row("WORKING", id: String(repeating: "c", count: 32), alias: "CX2", remaining: 120000)
         try receive(store, at: 0, sequence: 1)
         try receive(store, at: 1000, sequence: 2, rows: [second, row("WORKING", alias: "CX3", remaining: 120000)])
@@ -172,7 +172,7 @@ struct StatusDurationTests {
     }
 
     @Test func rowExpiryDiscardsDurationAndRecoveryStartsLowerBound() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1, rows: [row(remaining: 300)])
         let previous = store.sessions[0].statusTiming
         #expect(previous?.label(at: time(300)) == nil)
@@ -185,7 +185,7 @@ struct StatusDurationTests {
 
     @Test(arguments: [true, false])
     func freshPacketCannotBridgeExpiredPriorEvidenceWithoutExpiryTick(wholePacket: Bool) throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1, rows: [row(remaining: wholePacket ? 120000 : 300)])
         let recovery = wholePacket ? 2100 : 500
         try receive(store, at: recovery, sequence: 2)
@@ -195,7 +195,7 @@ struct StatusDurationTests {
 
     @Test(arguments: [FeedHealth.unavailable, .invalid, .stale])
     func failedObservationDiscardsContinuity(_ health: FeedHealth) throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1)
         store.fail(health)
         #expect(store.sessions[0].statusTiming == nil)
@@ -204,7 +204,7 @@ struct StatusDurationTests {
     }
 
     @Test func missingAndUnknownRowsCannotRetainTiming() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1)
         try receive(store, at: 500, sequence: 2, rows: [])
         #expect(store.sessions.isEmpty)
@@ -217,7 +217,7 @@ struct StatusDurationTests {
     }
 
     @Test func generationAndLifecycleChangesRebaselineEvenWhenStatusIsUnchanged() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1)
         let newGeneration = String(repeating: "d", count: 32)
         try receive(store, at: 1000, sequence: 1, generation: newGeneration)
@@ -226,13 +226,13 @@ struct StatusDurationTests {
         #expect(store.sessions[0].statusTiming == nil)
         try receive(store, at: 1500, sequence: 2, generation: newGeneration)
         #expect(store.sessions[0].statusTiming?.label(at: time(1500)) == "≥0s")
-        let relaunched = MonitorStore()
+        let relaunched = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(relaunched, at: 1500, sequence: 2, generation: newGeneration)
         #expect(relaunched.sessions[0].statusTiming?.label(at: time(1500)) == "≥0s")
     }
 
     @Test func clockRegressionRetiresTimingWithoutUsingWallTimeAsDuration() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         try receive(store, at: 0, sequence: 1)
         let timing = try #require(store.sessions[0].statusTiming)
         #expect(timing.label(at: MonitorTime(wallMS: 9999999, continuousMS: 1499)) == "≥0s")

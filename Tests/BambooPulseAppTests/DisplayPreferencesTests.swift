@@ -74,7 +74,7 @@ struct DisplayPreferencesTests {
 @Suite("Status duration presentation") @MainActor
 struct StatusDurationPresentationTests {
     @Test func statusAndDurationHaveRoomInBothLayouts() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row("TURN_ENDED", alias: "CX9999", remaining: 120000)])), at: time(), epoch: 0)
         let session = try #require(store.sessions.first)
         for type in PopoverViewType.allCases {
@@ -89,7 +89,7 @@ struct StatusDurationPresentationTests {
     }
 
     @Test func subtitleKeepsDurationAfterStatusAndRespectsDisplayChoices() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row(remaining: 120000)])), at: time(), epoch: 0)
         let session = try #require(store.sessions.first)
         for viewType in PopoverViewType.allCases {
@@ -106,7 +106,7 @@ struct StatusDurationPresentationTests {
     }
 
     @Test func unknownAndSyntheticRowsDoNotShowLiveDurations() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row("UNKNOWN")])), at: time(), epoch: 0)
         for session in store.sessions + MonitorStore(synthetic: true).sessions {
             let view = SessionRow(session: session, showAlias: false, viewType: .compact, showStatus: true,

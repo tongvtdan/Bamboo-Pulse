@@ -10,7 +10,8 @@ public final class MonitorStore {
     @ObservationIgnored private var nextGeminiChange = Double.infinity
     private let geminiTitles: GeminiTitles
     public var sessions: [Session] { codexSessions + geminiSessions }
-    public var displayHealth: FeedHealth { geminiSessions.isEmpty ? health : .monitoring }
+    /// Hook-observed rows (Gemini) are independent of the Codex feed's health.
+    public var hookSessions: [Session] { geminiSessions }
 
     @discardableResult public func updateGemini(_ incoming: [GeminiHook], at time: MonitorTime) -> [String] {
         guard !isSynthetic else { return [] }
@@ -101,7 +102,13 @@ public final class MonitorStore {
     public var observationGeneration: String? { generation }
     public var workingCount: Int { sessions.filter { $0.state == .working }.count }
     public var summary: String {
-        if displayHealth != .monitoring && displayHealth != .synthetic { return "Status unknown" }
+        if health != .monitoring && health != .synthetic {
+            // Keep the Codex outage visible next to independently observed hook rows.
+            guard !hookSessions.isEmpty else { return "Status unknown" }
+            let attention = hookSessions.filter { $0.state == .needsAttention }.count
+            let working = hookSessions.filter { $0.state == .working }.count
+            return "\(attention) needs you · \(working) working · Codex status unknown"
+        }
         if sessions.isEmpty { return "No sessions observed" }
         return "\(attentionCount) needs you · \(workingCount) working"
     }

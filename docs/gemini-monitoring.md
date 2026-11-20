@@ -4,6 +4,8 @@ Open the live Bamboo Pulse app. In Settings → Monitoring, choose **Gemini in A
 
 When a workspace already has a hooks file, Pulse offers to copy its named JSON group. Merge that group into the existing top-level object. To disconnect, use the same Settings button. For a merged file, remove only the `bamboo-pulse-gemini` group yourself. Workspace hook files contain the local path to your Pulse executable. Review them before committing them to a shared repository.
 
+**Monitor Gemini across projects** adds the same hooks to your Antigravity and Gemini CLI user settings instead. Without a configured workspace, a multi-root workspace is reported under its first root. Pulse recognizes its own entries even after the app moves, and enabling again updates their executable path. Before writing, Pulse keeps a private copy of each original file in `~/Library/Application Support/Bamboo Pulse/config-backups`. Disabling restores the original bytes and permissions when the file is unchanged since Pulse wrote it. Otherwise Pulse removes only its own entries.
+
 | Pulse state | Evidence |
 | --- | --- |
 | Working | A recent invocation reported a Gemini model in the configured workspace. |

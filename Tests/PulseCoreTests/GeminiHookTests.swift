@@ -30,7 +30,7 @@ struct GeminiHookTests {
     }
 
     @MainActor @Test func liveRowsAgeAndRecoverIndependentlyOfCodex() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let working = try #require(try event("PreInvocation"))
         func update(_ events: [GeminiHook], _ now: Double) {
             store.updateGemini(events, at: MonitorTime(wallMS: now, continuousMS: now))
@@ -54,7 +54,7 @@ struct GeminiHookTests {
     }
 
     @MainActor @Test func concurrentChatsAndOtherModels() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let time = MonitorTime(wallMS: 1000, continuousMS: 1000)
         store.updateGemini([try #require(try event("PreInvocation", model: "claude"))], at: time)
         #expect(store.sessions.isEmpty)
@@ -87,13 +87,16 @@ struct GeminiHookTests {
 
     @MainActor @Test func cliEventsUseSourceTimeAndRejectUnrelatedAlerts() throws {
         func hook(_ event: String, type: String = "ToolPermission", stamp: String = "1970-01-01T00:00:01.000Z",
-                  expected: String? = nil) throws -> GeminiHook? {
+                  expected: String? = nil, now: Double = 1000) throws -> GeminiHook? {
             let data = try JSONSerialization.data(withJSONObject: ["session_id": chat, "hook_event_name": event,
                 "timestamp": stamp, "notification_type": type, "prompt": "private fixture"])
-            return GeminiHook.projectCLI(data, event: expected ?? event)
+            return GeminiHook.projectCLI(data, event: expected ?? event, now: now)
         }
         let permission = try #require(try hook("Notification"))
-        let ended = try #require(try hook("AfterAgent", stamp: "1970-01-01T00:00:02Z"))
+        let ended = try #require(try hook("AfterAgent", stamp: "1970-01-01T00:00:02Z", now: 2000))
+        // Launch delay: the event is stamped when the hook runs, within the allowed skew.
+        #expect(try hook("Notification", now: 4000)?.observed == 4000)
+        #expect(try hook("Notification", now: 1000 + GeminiHook.cliClockSkewMS + 1) == nil)
         #expect(permission.id == ended.id && permission.id != chat)
         #expect(try hook("Notification", expected: "AfterAgent") == nil)
         #expect(try hook("Notification", type: "Other") == nil)
@@ -103,7 +106,7 @@ struct GeminiHookTests {
             #expect(try hook("Notification", stamp: malformed) == nil)
         }
         #expect(try hook("Notification", stamp: "1970-01-01T01:00:01.000+01:00") == permission)
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         func update(_ events: [GeminiHook], _ ms: Double) -> [String] {
             store.updateGemini(events, at: MonitorTime(wallMS: ms, continuousMS: ms))
         }
@@ -124,7 +127,7 @@ struct GeminiHookTests {
         let now = MonitorTime(wallMS: 1002, continuousMS: 1002)
         for order in [[request, ended], [ended, request]] {
             for split in [false, true] {
-                let store = MonitorStore()
+                let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
                 if split { store.updateGemini([order[0]], at: now) }
                 #expect(store.updateGemini(split ? [order[1]] : order, at: now).isEmpty)
                 #expect(store.sessions.first?.state == .unknown)
@@ -140,12 +143,12 @@ struct GeminiHookTests {
         var frame = try JSONSerialization.data(withJSONObject: ["session_id": chat, "hook_event_name": "AfterAgent",
             "timestamp": "2026-11-16T00:00:00.123Z", "prompt_response": String(repeating: "x", count: 160_000)])
         frame.append(Data(repeating: 0x20, count: GeminiHook.cliFrameLimit - frame.count))
-        let event = try #require(GeminiHook.projectCLI(frame, event: "AfterAgent"))
+        let event = try #require(GeminiHook.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123))
         #expect(event.state == .turnEnded)
         #expect(try JSONEncoder().encode(event).count < 512)
         #expect(throws: (any Error).self) { try StrictJSON.object(frame) }
         frame.append(0x20)
-        #expect(GeminiHook.projectCLI(frame, event: "AfterAgent") == nil)
+        #expect(GeminiHook.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123) == nil)
     }
 
     @MainActor @Test func destinationBindsToObservedSessionAndExpires() throws {
@@ -156,7 +159,7 @@ struct GeminiHookTests {
         #expect(url.scheme == "antigravity-ide" && url.host == "google.google-antigravity")
         let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(query == [URLQueryItem(name: "cascadeId", value: chat), URLQueryItem(name: "path", value: "/fixture")])
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.updateGemini([working], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
         let session = try #require(store.sessions.first)
         #expect(session.geminiURL(at: MonitorTime(wallMS: 1001, continuousMS: 1001)) == url)
@@ -169,7 +172,7 @@ struct GeminiHookTests {
         #expect(!forged.valid)
         var moved = working
         moved.destination = GeminiDestination(conversationID: chat, workspace: "/other")
-        let ambiguous = MonitorStore()
+        let ambiguous = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         ambiguous.updateGemini([working, moved], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
         #expect(ambiguous.sessions.first?.state == .unknown)
         #expect(ambiguous.sessions.first?.geminiDestination == nil)
@@ -199,5 +202,24 @@ struct GeminiHookTests {
         #expect(try config.status() == .occupied)
         #expect(throws: (any Error).self) { try config.remove() }
         #expect(try String(contentsOf: file, encoding: .utf8) == "custom")
+    }
+
+    @Test func symlinkedWorkspaceMatchesResolvedHookArgument() throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let real = base.appendingPathComponent("real/app")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let link = base.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: base.appendingPathComponent("real"))
+        let reported = link.appendingPathComponent("app").path
+        let raw: [String: Any] = ["modelName": "gemini-3-pro", "conversationId": chat, "workspacePaths": [reported],
+            "transcriptPath": home + "/.gemini/antigravity-ide/brain/" + chat + "/.system_generated/logs/transcript.jsonl"]
+        let data = try JSONSerialization.data(withJSONObject: raw)
+        // The workspace hook argument is the resolved path (see GeminiWorkspaceHooks).
+        let event = GeminiHook.project(data, event: "PreInvocation", workspace: real.resolvingSymlinksInPath().path,
+                                       home: home, now: 1000)
+        #expect(event?.state == .working)
+        #expect(event?.destination?.workspace == reported)
+        #expect(GeminiHook.project(data, event: "PreInvocation", workspace: "/elsewhere", home: home, now: 1000) == nil)
     }
 }

@@ -137,4 +137,12 @@ struct MenuBarSummaryTests {
             #expect(stillBadge.image === animatedBadge.image)
         }
     }
+
+    @Test func codexOutageStaysVisibleNextToHookRows() {
+        let summary = MenuBarSummary(states: [.unknown, .working], health: .stale, isSynthetic: false, hookStates: [.working])
+        #expect(!summary.isUnavailable && summary.codexUnavailable)
+        #expect(summary.groups == [MenuBarStatusCount(state: .working, count: 1)])
+        #expect(summary.toolTip == "Bamboo Pulse. Working: 1. Codex status unknown.")
+        #expect(MenuBarSummary(states: [.unknown], health: .stale, isSynthetic: false).isUnavailable)
+    }
 }

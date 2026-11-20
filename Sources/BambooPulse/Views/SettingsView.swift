@@ -8,6 +8,7 @@ struct SettingsView: View {
 
     var manageSetup: (() -> Void)? = nil
     var usesExistingMonitoring = false
+    var manageGlobalGemini: (() -> Void)? = nil
     var manageGemini: (() -> Void)? = nil
 
     var body: some View {
@@ -54,6 +55,7 @@ struct SettingsView: View {
                     Text("Using existing local monitoring.").foregroundStyle(.secondary)
                 }
                 if let manageSetup { Button("Manage monitoring…", action: manageSetup) }
+                if let manageGlobalGemini { Button("Monitor Gemini across projects", action: manageGlobalGemini) }
                 if let manageGemini { Button("Gemini in Antigravity IDE…", action: manageGemini) }
                 LabeledContent(status.headline, value: status.inventory)
                 if let recovery = status.recovery {

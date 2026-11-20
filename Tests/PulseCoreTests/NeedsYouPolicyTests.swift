@@ -79,7 +79,7 @@ struct NeedsYouPolicyTests {
     }
 
     @MainActor private func expiryRecoveryBeforeTickIsSilent(wholePacket: Bool) throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         var policy = NeedsYouPolicy()
         let otherID = String(repeating: "c", count: 32)
         func receive(_ state: String, sequence: Int, delta: Int, remaining: Int,

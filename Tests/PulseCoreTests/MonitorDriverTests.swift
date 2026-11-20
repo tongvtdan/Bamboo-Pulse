@@ -6,7 +6,7 @@ import Testing
 struct MonitorDriverTests {
     @Test(arguments: [FeedError.invalidData, .unavailable])
     func readFailurePreservesReasonAndRecoversOnlyOnFreshEvidence(_ error: FeedError) async throws {
-        let store = MonitorStore(), feed = SuspendedFeed()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), feed = SuspendedFeed()
         let driver = MonitorDriver(store: store, feed: feed, interval: .milliseconds(5), clock: { time() })
         driver.start()
         defer { driver.stop() }
@@ -45,7 +45,7 @@ struct MonitorDriverTests {
     }
 
     @Test func observesWithoutCreatingAnyViewAndStopsCleanly() async throws {
-        let store = MonitorStore(), feed = CountingFeed()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), feed = CountingFeed()
         let driver = MonitorDriver(store: store, feed: feed, interval: .milliseconds(5), tick: .milliseconds(5))
         driver.start()
         driver.start()
@@ -63,7 +63,7 @@ struct MonitorDriverTests {
     }
 
     @Test func expiryContinuesWhileNextReadIsSuspended() async throws {
-        let store = MonitorStore(), feed = SuspendedFeed()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), feed = SuspendedFeed()
         var updates: [FeedHealth] = []
         let driver = MonitorDriver(store: store, feed: feed, interval: .milliseconds(5), tick: .milliseconds(5),
                                    onUpdate: { updates.append(store.health) })
@@ -100,7 +100,7 @@ struct MonitorDriverTests {
     }
 
     @Test func lateCancelledReadCannotOverwriteRestartedDriver() async throws {
-        let store = MonitorStore(), feed = SuspendedFeed()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), feed = SuspendedFeed()
         let driver = MonitorDriver(store: store, feed: feed, interval: .seconds(10))
         driver.start()
         for _ in 0..<100 {

@@ -32,14 +32,14 @@ struct SessionRow: View {
             activate()
             return .handled
         }
-        .help("\(session.title) · \(session.provider) · \(session.alias) · \(session.state.label). \(timingHint(at: time))\(actionHint)")
+        .help("\(session.title) · \(session.provider) · \(session.alias) · \(session.state.label). \(timingHint(at: time))\(actionHint(at: time))")
 
     }
 
-    private var actionHint: String {
+    func actionHint(at time: MonitorTime) -> String {
         if isSynthetic { return "Sample session. Opening a real chat is unavailable." }
         if session.isGemini {
-            return session.geminiURL(at: .now) != nil ? "Open this conversation in Antigravity IDE." : "Continue in the originating Gemini session."
+            return session.geminiURL(at: time) != nil ? "Open this conversation in Antigravity IDE." : "Continue in the originating Gemini session."
         }
         return "Open this chat in Codex"
     }

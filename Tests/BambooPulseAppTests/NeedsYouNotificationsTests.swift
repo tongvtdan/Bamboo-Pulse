@@ -42,7 +42,7 @@ private final class FakeAttentionCenter: AttentionNotificationCenter {
 @Suite("Needs you notifications") @MainActor
 struct NeedsYouNotificationsTests {
     private func make(synthetic: Bool = false) -> (MonitorStore, NeedsYouNotifications, FakeAttentionCenter, UserDefaults) {
-        let store = MonitorStore(synthetic: synthetic), center = FakeAttentionCenter()
+        let store = MonitorStore(synthetic: synthetic, geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-test-" + UUID().uuidString)!
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }, openPulse: {})
         return (store, notifications, center, defaults)
@@ -76,7 +76,8 @@ struct NeedsYouNotificationsTests {
             let payload = try JSONSerialization.data(withJSONObject: [
                 "session_id": "00000000-0000-4000-8000-000000000001", "hook_event_name": event,
                 "notification_type": "ToolPermission", "timestamp": stamp])
-            let hook = try #require(GeminiHook.projectCLI(payload, event: event))
+            let now = try #require(ISO8601DateFormatter().date(from: stamp)).timeIntervalSince1970 * 1000
+            let hook = try #require(GeminiHook.projectCLI(payload, event: event, now: now))
             notifications.update(geminiRequests: store.updateGemini([hook], at: time()))
         }
         try observe("Notification", stamp: "1970-01-01T00:01:39Z")
@@ -147,7 +148,7 @@ struct NeedsYouNotificationsTests {
 
     @Test(arguments: [true, false])
     func queuedAlertCannotReviveAfterExpiryRecoveryBeforeTick(wholePacket: Bool) async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-expiry-" + UUID().uuidString)!
         var now = time(), opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center,
@@ -267,7 +268,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func currentClickConsumesTheAlertWithoutOpeningCodexOrRearmingIt() async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-current-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }
@@ -288,7 +289,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func staleClickOpensCurrentPulseWithExplanationAndForeignIDsDoNothing() async {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }
@@ -322,7 +323,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func macOSPermissionChangeRefreshesWhileAppRemainsInBackground() async {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-background-" + UUID().uuidString)!
         var now = time()
         center.permission = .denied
@@ -343,7 +344,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func testNotificationIsExplicitAndIndependentOfSessionAvailability() async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-test-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }

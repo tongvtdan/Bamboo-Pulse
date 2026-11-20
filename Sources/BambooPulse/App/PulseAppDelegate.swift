@@ -57,6 +57,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
                 else { Task { await self.configureMonitoring(manage: true) } }
             } : nil,
             usesExistingMonitoring: source == .existing,
+            manageGlobalGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGlobalGemini() },
             manageGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGemini() })
         menuBar = MenuBarController(store: store, preferences: preferences, navigation: navigation, attention: attention) { [weak self] in
             self?.settings?.present()
@@ -191,6 +192,24 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert(error: error)
             alert.runModal()
         }
+    }
+
+    private func manageGlobalGemini() {
+        do {
+            guard geminiSocket != nil, let binary = Bundle.main.executableURL else {
+                throw NSError(domain: "Gemini", code: 1, userInfo: [NSLocalizedDescriptionKey: "Close other live copies of Pulse and reopen this one."])
+            }
+            let config = GeminiGlobalHooks(home: FileManager.default.homeDirectoryForCurrentUser, executable: binary)
+            let installed = try config.isInstalled()
+            let alert = NSAlert()
+            alert.messageText = installed ? "Disable Gemini monitoring across projects?" : "Monitor Gemini across projects?"
+            alert.informativeText = installed
+                ? "Remove the global Pulse hooks for Antigravity IDE and Gemini CLI."
+                : "Add hooks to your Antigravity and Gemini CLI user settings. Pulse receives local session activity and an IDE navigation target. Prompts and replies are discarded."
+            alert.addButton(withTitle: installed ? "Disable" : "Enable")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { try config.setEnabled(!installed) }
+        } catch { NSAlert(error: error).runModal() }
     }
 
     private func manageGemini() {

@@ -3,6 +3,16 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// Foundation spells the macOS temporary directory /tmp; IDE events may use /private/tmp.
+private func temporaryDirectoryAlias(_ path: String) -> String {
+    path.hasPrefix("/private/tmp/") ? String(path.dropFirst("/private".count)) : path
+}
+
+// Compare workspace paths the same way on both sides: symlinks resolved, /private/tmp aliased.
+func comparableWorkspace(_ path: String) -> String {
+    temporaryDirectoryAlias(URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path)
+}
+
 /// A local navigation target carried only by IDE events and retained in memory.
 public struct GeminiDestination: Codable, Equatable, Sendable {
     public let conversationID: String
@@ -18,7 +28,7 @@ public struct GeminiDestination: Codable, Equatable, Sendable {
         guard UUID(uuidString: conversationID)?.uuidString.lowercased() == conversationID,
               workspace.hasPrefix("/"), workspace.utf8.count <= 1024,
               !workspace.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              URL(fileURLWithPath: workspace).standardizedFileURL.path == workspace else { return nil }
+              temporaryDirectoryAlias(URL(fileURLWithPath: workspace).standardizedFileURL.path) == temporaryDirectoryAlias(workspace) else { return nil }
         var parts = URLComponents()
         parts.scheme = "antigravity-ide"
         parts.host = "google.google-antigravity"
@@ -37,19 +47,24 @@ public struct GeminiHook: Codable, Equatable {
     let observed: Double
     var destination: GeminiDestination? = nil
 
-    public static func project(_ data: Data, event: String, workspace: String, home: String, now: Double) -> Self? {
+    public static func project(_ data: Data, event: String, workspace: String? = nil, home: String, now: Double) -> Self? {
         guard ["PreInvocation", "Stop"].contains(event),
               let object = try? StrictJSON.object(data) as? [String: Any],
               let conversation = object["conversationId"] as? String,
               UUID(uuidString: conversation)?.uuidString.lowercased() == conversation,
               let model = object["modelName"] as? String, model.utf8.count <= 100,
-              workspace.hasPrefix("/"), let paths = object["workspacePaths"] as? [String],
-              paths.contains(workspace), let transcript = object["transcriptPath"] as? String
+              let paths = object["workspacePaths"] as? [String], !paths.isEmpty,
+              // Without a configured workspace (global hooks), a multi-root workspace uses its first root.
+              let workspace = workspace.map(comparableWorkspace).flatMap({ wanted in
+                  paths.first { comparableWorkspace($0) == wanted } }) ?? (workspace == nil ? paths.first : nil),
+              let transcript = object["transcriptPath"] as? String
         else { return nil }
         let log = "/brain/" + conversation + "/.system_generated/logs/"
-        let documented = home + "/.gemini/antigravity-ide" + log + "transcript.jsonl"
-        let observed = home + "/.gemini/antigravity" + log + "transcript_full.jsonl"
-        guard transcript == documented || transcript == observed else { return nil }
+        let profile = temporaryDirectoryAlias(home)
+        let documented = profile + "/.gemini/antigravity-ide" + log + "transcript.jsonl"
+        let observed = profile + "/.gemini/antigravity" + log + "transcript_full.jsonl"
+        let source = temporaryDirectoryAlias(transcript)
+        guard source == documented || source == observed else { return nil }
         let id = SHA256.hash(data: Data(("gemini-ide/" + conversation).utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
         let gemini = model.lowercased().wholeMatch(of: /^gemini[- ][a-z0-9][a-z0-9 ._()-]*$/) != nil
@@ -67,7 +82,11 @@ public struct GeminiHook: Codable, Equatable {
     // CLI frames also carry the prompt and model response.
     public static let cliFrameLimit = 2 * 1024 * 1024
 
-    public static func projectCLI(_ data: Data, event: String) -> Self? {
+    /// Maximum disagreement between the CLI payload timestamp and the hook process clock.
+    public static let cliClockSkewMS = 30000.0
+
+    /// `now` is the hook process's clock; launch delay never ages the event out.
+    public static func projectCLI(_ data: Data, event: String, now: Double) -> Self? {
         guard let object = try? StrictJSON.object(data, byteLimit: cliFrameLimit) as? [String: Any],
               object["hook_event_name"] as? String == event,
               let session = object["session_id"] as? String,
@@ -79,7 +98,8 @@ public struct GeminiHook: Codable, Equatable {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = stamp.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
         formatter.isLenient = false
-        guard let date = formatter.date(from: stamp) else { return nil }
+        guard let date = formatter.date(from: stamp), now.isFinite,
+              abs(now - date.timeIntervalSince1970 * 1000) <= cliClockSkewMS else { return nil }
         let state: SessionState
         switch event {
         case "AfterAgent": state = .turnEnded
@@ -88,7 +108,7 @@ public struct GeminiHook: Codable, Equatable {
         }
         let digest = SHA256.hash(data: Data(("gemini-cli/" + uuid.uuidString).utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
-        return Self(id: "cli-" + digest, state: state, observed: date.timeIntervalSince1970 * 1000)
+        return Self(id: "cli-" + digest, state: state, observed: now)
     }
 
     var valid: Bool {
