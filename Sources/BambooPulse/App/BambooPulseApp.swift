@@ -11,7 +11,26 @@ struct BambooPulseApp {
         return data
     }
 
+    /// Reads the whole frame so Claude Code never sees a broken pipe; keeps at most `limit + 1` bytes.
+    private static func drainedHookInput(limit: Int) -> Data? {
+        var data = Data()
+        while let part = try? FileHandle.standardInput.read(upToCount: 65536), !part.isEmpty {
+            if data.count <= limit { data.append(part.prefix(limit + 1 - data.count)) }
+        }
+        return data.count <= limit ? data : nil
+    }
+
     @MainActor static func main() {
+        if CommandLine.arguments.dropFirst().first == "--claude-hook" {
+            // Print nothing and always exit 0: UserPromptSubmit stdout becomes model
+            // context, and some exit codes block tools or prompts.
+            let args = CommandLine.arguments
+            if args.count == 3, let data = drainedHookInput(limit: ClaudeHook.frameLimit),
+               let event = ClaudeHook.project(data, event: args[2], now: Date().timeIntervalSince1970 * 1000) {
+                HookSocket.send(event)
+            }
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--gemini-cli-hook" {
             let args = CommandLine.arguments
             if args.count == 3, let data = try? hookInput(limit: HookEvent.cliFrameLimit),

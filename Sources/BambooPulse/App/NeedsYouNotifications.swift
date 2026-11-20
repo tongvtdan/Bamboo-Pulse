@@ -5,7 +5,12 @@ import PulseCore
 import UserNotifications
 
 enum AttentionAuthorization: Sendable { case notDetermined, allowed, denied, alertsDisabled }
-enum AttentionNotificationKind { case needsYou, geminiPermission, test }
+enum AttentionNotificationKind { case needsYou, geminiPermission, claudeInput, test }
+
+/// Rows whose Needs you comes from local hooks, independently of the Codex feed.
+private func hookRequest(_ sessionID: String) -> Bool {
+    sessionID.hasPrefix("gemini:cli-") || sessionID.hasPrefix("claude:")
+}
 
 @MainActor
 protocol AttentionNotificationCenter: AnyObject {
@@ -60,6 +65,7 @@ final class NativeAttentionNotificationCenter: AttentionNotificationCenter {
         case .test: content.body = "Click this notification to open Pulse."
         case .needsYou: content.body = "An observed session needs your attention. Open Pulse to check."
         case .geminiPermission: content.body = "Gemini CLI requested tool permission. Review the request in your terminal."
+        case .claudeInput: content.body = "Claude Code is waiting for your input. Review it in your Claude session."
         }
         content.threadIdentifier = "bamboo-pulse.attention"
         logger.info("Submitting local notification; test=\(kind == .test, privacy: .public)")
@@ -216,7 +222,7 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
         let stale = active.keys.filter { !isCurrent($0) }
         if !stale.isEmpty { center.remove(identifiers: stale) }
         for id in stale { active.removeValue(forKey: id) }
-        let sessions = policy.update(sessions: store.sessions.filter { !$0.isGemini }, health: store.health,
+        let sessions = policy.update(sessions: store.sessions.filter { !$0.isHookObserved }, health: store.health,
             generation: store.observationGeneration, epoch: store.epoch, enabled: enabled, synthetic: store.isSynthetic)
         for sessionID in sessions + (enabled ? hookRequests : []) {
             guard let continuity = store.sessions.first(where: { $0.id == sessionID })?.observationContinuity else { continue }
@@ -273,7 +279,7 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
         store.refresh(at: now)
         guard ready, !stopped, !store.isSynthetic, isEnabled, !isRequestingPermission, authorization == .allowed,
               let episode = active[identifier], episode.epoch == store.epoch else { return false }
-        if episode.sessionID.hasPrefix("gemini:cli-") {
+        if hookRequest(episode.sessionID) {
             store.updateHooks([], at: now)
         } else if store.health != .monitoring || episode.generation != store.observationGeneration {
             return false
@@ -293,8 +299,10 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
             return
         }
         do {
-            let gemini = active[identifier]?.sessionID.hasPrefix("gemini:cli-") == true
-            try await center.add(identifier: identifier, kind: gemini ? .geminiPermission : .needsYou)
+            let session = active[identifier]?.sessionID ?? ""
+            let kind: AttentionNotificationKind = session.hasPrefix("claude:") ? .claudeInput
+                : session.hasPrefix("gemini:cli-") ? .geminiPermission : .needsYou
+            try await center.add(identifier: identifier, kind: kind)
             if !isCurrent(identifier) { center.remove(identifiers: [identifier]) }
             else { deliveryFailed = false }
         } catch {

@@ -26,9 +26,9 @@ struct SessionRow: View {
                 .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(isFocused ? Color.accentColor : .clear, lineWidth: 1.5) }
         }
         .buttonStyle(.plain)
-        .disabled(isSynthetic || (session.isGemini && session.geminiURL(at: time) == nil))
+        .disabled(isSynthetic || session.isClaude || (session.isGemini && session.geminiURL(at: time) == nil))
         .onKeyPress(.return) {
-            guard !isSynthetic, !session.isGemini || session.geminiURL(at: time) != nil else { return .ignored }
+            guard !isSynthetic, !session.isClaude, !session.isGemini || session.geminiURL(at: time) != nil else { return .ignored }
             activate()
             return .handled
         }
@@ -38,6 +38,7 @@ struct SessionRow: View {
 
     func actionHint(at time: MonitorTime) -> String {
         if isSynthetic { return "Sample session. Opening a real chat is unavailable." }
+        if session.isClaude { return "Continue in the originating Claude Code session." }
         if session.isGemini {
             return session.geminiURL(at: time) != nil ? "Open this conversation in Antigravity IDE." : "Continue in the originating Gemini session."
         }
@@ -58,14 +59,14 @@ struct SessionRow: View {
         guard showStatus else { return "" }
         var suffix = " · \(session.state.label)"
         if let duration = session.statusTiming?.label(at: time) {
-            suffix += session.isGemini ? " · observed " + duration + " ago" : " · " + duration
+            suffix += session.isHookObserved ? " · observed " + duration + " ago" : " · " + duration
         }
         return suffix
     }
 
     private func timingHint(at time: MonitorTime) -> String {
         guard showStatus, let timing = session.statusTiming, let duration = timing.label(at: time) else { return "" }
-        if session.isGemini { return "Last observed " + duration + " ago. " }
+        if session.isHookObserved { return "Last observed " + duration + " ago. " }
         return "Continuously observed for \(duration). "
             + (timing.isLowerBound ? "The actual status may have started earlier. " : "Measured from the observed status change. ")
     }

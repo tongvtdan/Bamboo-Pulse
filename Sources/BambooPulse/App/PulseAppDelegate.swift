@@ -58,7 +58,8 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
             } : nil,
             usesExistingMonitoring: source == .existing,
             manageGlobalGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGlobalGemini() },
-            manageGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGemini() })
+            manageGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGemini() },
+            manageClaude: store.isSynthetic ? nil : { [weak self] in self?.manageClaude() })
         menuBar = MenuBarController(store: store, preferences: preferences, navigation: navigation, attention: attention) { [weak self] in
             self?.settings?.present()
         }
@@ -206,6 +207,24 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = installed
                 ? "Remove the global Pulse hooks for Antigravity IDE and Gemini CLI."
                 : "Add hooks to your Antigravity and Gemini CLI user settings. Pulse receives local session activity and an IDE navigation target. Prompts and replies are discarded."
+            alert.addButton(withTitle: installed ? "Disable" : "Enable")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { try config.setEnabled(!installed) }
+        } catch { NSAlert(error: error).runModal() }
+    }
+
+    private func manageClaude() {
+        do {
+            guard geminiSocket != nil, let binary = Bundle.main.executableURL else {
+                throw NSError(domain: "Claude", code: 1, userInfo: [NSLocalizedDescriptionKey: "Close other live copies of Pulse and reopen this one."])
+            }
+            let config = ClaudeCodeHooks(home: FileManager.default.homeDirectoryForCurrentUser, executable: binary)
+            let installed = try config.isInstalled()
+            let alert = NSAlert()
+            alert.messageText = installed ? "Disable Claude Code monitoring?" : "Monitor Claude Code?"
+            alert.informativeText = installed
+                ? "Remove the Pulse hooks from " + config.settings.path + ". Sessions already running keep them until restarted."
+                : "Pulse adds hooks to " + config.settings.path + " for every project. Each hook sends Pulse a hashed session ID, the session state and the project folder name. Prompts, tool details, messages and transcripts are discarded. Start new Claude Code sessions, then review the hooks with /hooks. Keep Pulse at its current location."
             alert.addButton(withTitle: installed ? "Disable" : "Enable")
             alert.addButton(withTitle: "Cancel")
             if alert.runModal() == .alertFirstButtonReturn { try config.setEnabled(!installed) }

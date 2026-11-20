@@ -10,6 +10,7 @@ struct SettingsView: View {
     var usesExistingMonitoring = false
     var manageGlobalGemini: (() -> Void)? = nil
     var manageGemini: (() -> Void)? = nil
+    var manageClaude: (() -> Void)? = nil
 
     var body: some View {
         let status = MonitoringStatus(store: store)
@@ -57,6 +58,7 @@ struct SettingsView: View {
                 if let manageSetup { Button("Manage monitoring…", action: manageSetup) }
                 if let manageGlobalGemini { Button("Monitor Gemini across projects", action: manageGlobalGemini) }
                 if let manageGemini { Button("Gemini in Antigravity IDE…", action: manageGemini) }
+                if let manageClaude { Button("Monitor Claude Code", action: manageClaude) }
                 LabeledContent(status.headline, value: status.inventory)
                 if let recovery = status.recovery {
                     Text(status.detail).foregroundStyle(.secondary)

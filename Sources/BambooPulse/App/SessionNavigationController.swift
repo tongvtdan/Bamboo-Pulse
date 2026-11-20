@@ -26,7 +26,7 @@ final class SessionNavigationController {
     }
 
     func activate(_ session: Session, synthetic: Bool) {
-        guard !synthetic else { return }
+        guard !synthetic, !session.isClaude else { return }
         if session.isGemini {
             _ = openGemini(session, synthetic: synthetic)
             return

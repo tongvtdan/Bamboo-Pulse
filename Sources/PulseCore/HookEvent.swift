@@ -46,6 +46,14 @@ public struct HookEvent: Codable, Equatable {
     let state: SessionState
     let observed: Double
     var destination: GeminiDestination? = nil
+    /// Claude Code only: the working directory's last path component, for the row name.
+    var project: String? = nil
+
+    /// A folder name safe to display; never a path.
+    static func displayableProject(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 80 && value != "." && value != ".." && !value.contains("/")
+            && !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
 
     public static func project(_ data: Data, event: String, workspace: String? = nil, home: String, now: Double) -> Self? {
         guard ["PreInvocation", "Stop"].contains(event),
@@ -111,12 +119,17 @@ public struct HookEvent: Codable, Equatable {
         return Self(id: "cli-" + digest, state: state, observed: now)
     }
 
+    var isClaude: Bool { id.hasPrefix("claude-") }
+
     var valid: Bool {
         let cli = id.hasPrefix("cli-")
-        let digest = cli ? id.dropFirst(4) : id[...]
-        let states: [SessionState] = cli ? [.turnEnded, .needsAttention] : [.working, .turnEnded, .unknown]
-        return digest.utf8.count == 32 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-            && states.contains(state) && observed.isFinite
+        let digest = cli ? id.dropFirst(4) : isClaude ? id.dropFirst(7) : id[...]
+        let states: [SessionState] = isClaude ? [.working, .needsAttention, .turnEnded, .unknown]
+            : cli ? [.turnEnded, .needsAttention] : [.working, .turnEnded, .unknown]
+        let hex = digest.utf8.count == 32 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        guard hex, states.contains(state), observed.isFinite else { return false }
+        if isClaude { return destination == nil && (project.map(Self.displayableProject) ?? true) }
+        return project == nil
             && (destination == nil || (!cli && state != .unknown && destination?.sessionID == "gemini:" + id && destination?.url != nil))
     }
 }
@@ -188,7 +201,7 @@ public final class HookSocket {
             guard size > 0, size <= Self.packetLimit else { continue }
             let data = Data(buffer.prefix(size))
             guard let fields = try? StrictJSON.object(data) as? [String: Any],
-                  Set(fields.keys).subtracting(["destination"]) == ["id", "state", "observed"],
+                  Set(fields.keys).subtracting(["destination", "project"]) == ["id", "state", "observed"],
                   let event = try? JSONDecoder().decode(HookEvent.self, from: data), event.valid else { continue }
             if let target = fields["destination"], !(target is NSNull) {
                 guard let target = target as? [String: Any],

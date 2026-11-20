@@ -8,10 +8,28 @@ public final class MonitorStore {
     @ObservationIgnored private var geminiEvents: [String: HookEvent] = [:]
     @ObservationIgnored private var latestGeminiClock: MonitorTime?
     @ObservationIgnored private var nextGeminiChange = Double.infinity
+    @ObservationIgnored private var endedClaude = Set<String>()
     private let geminiTitles: GeminiTitles
     public var sessions: [Session] { codexSessions + geminiSessions }
-    /// Hook-observed rows (Gemini) are independent of the Codex feed's health.
+    /// Hook-observed rows (Gemini and Claude Code) are independent of the Codex feed's health.
     public var hookSessions: [Session] { geminiSessions }
+
+    /// Hook rows stay listed this long after their last observation.
+    public static let hookRetentionMS = 120000.0
+    /// Claude rows are retained longer, so a held Needs you or Turn ended stays visible.
+    public static let claudeRetentionMS = 600000.0
+    /// Working (and every Gemini state) becomes Unknown after this long without evidence.
+    public static let hookFreshMS = 30000.0
+
+    private static func retention(_ event: HookEvent) -> Double {
+        event.isClaude ? claudeRetentionMS : hookRetentionMS
+    }
+
+    /// Claude cannot leave Needs you or Turn ended without a new hook event, so those
+    /// states hold until superseded (or retention ends). Working still expires.
+    private static func freshWindow(_ event: HookEvent) -> Double {
+        event.isClaude && [.needsAttention, .turnEnded].contains(event.state) ? claudeRetentionMS : hookFreshMS
+    }
 
     @discardableResult public func updateHooks(_ incoming: [HookEvent], at time: MonitorTime) -> [String] {
         guard !isSynthetic else { return [] }
@@ -22,7 +40,8 @@ public final class MonitorStore {
         latestGeminiClock = time
         guard !incoming.isEmpty || time.wallMS >= nextGeminiChange else { return [] }
         var requests = Set<String>()
-        geminiEvents = geminiEvents.filter { (0..<120000).contains(time.wallMS - $0.value.observed) }
+        geminiEvents = geminiEvents.filter { (0..<Self.retention($0.value)).contains(time.wallMS - $0.value.observed) }
+        endedClaude.formIntersection(geminiEvents.keys)
         for event in incoming {
             let age = time.wallMS - event.observed
             let previous = geminiEvents[event.id]
@@ -32,40 +51,57 @@ public final class MonitorStore {
             if let previous, event.observed == previous.observed {
                 // Equal-time observations cannot resolve conflicting states or destinations.
                 if event.state != previous.state || event.destination != previous.destination {
-                    geminiEvents[event.id] = HookEvent(id: event.id, state: .unknown, observed: event.observed)
+                    geminiEvents[event.id] = HookEvent(id: event.id, state: .unknown, observed: event.observed,
+                                                       project: event.project ?? previous.project)
+                    endedClaude.remove(event.id)
                 }
                 continue
             }
             if event.state != .unknown || previous != nil {
                 if event.state == .needsAttention {
-                    requests.insert("gemini:" + event.id)
+                    requests.insert(Self.rowID(event))
                 }
                 geminiEvents[event.id] = event
+                // A Claude session end is a tombstone: the row disappears until newer evidence.
+                if event.isClaude && event.state == .unknown { endedClaude.insert(event.id) }
+                else { endedClaude.remove(event.id) }
             }
         }
         nextGeminiChange = .infinity
         let titles = geminiTitles.lookup(geminiEvents.values.compactMap(\.destination))
-        let rows = geminiEvents.values.sorted { $0.id < $1.id }.map { event in
+        let rows = geminiEvents.values.sorted { $0.id < $1.id }.compactMap { event -> Session? in
             let age = time.wallMS - event.observed
+            nextGeminiChange = min(nextGeminiChange, event.observed + Self.retention(event))
+            guard !endedClaude.contains(event.id) else { return nil }
             let cli = event.id.hasPrefix("cli-")
-            let alias = String((cli ? event.id.dropFirst(4) : event.id[...]).prefix(8))
-            let fresh = age < 30000 && event.state != .unknown
-            nextGeminiChange = min(nextGeminiChange, event.observed + (fresh ? 30000 : 120000))
+            let digest = cli ? event.id.dropFirst(4) : event.isClaude ? event.id.dropFirst(7) : event.id[...]
+            let alias = String(digest.prefix(8))
+            let window = Self.freshWindow(event)
+            let fresh = age < window && event.state != .unknown
+            if fresh { nextGeminiChange = min(nextGeminiChange, event.observed + window) }
             let timing = fresh ? StatusTiming(startedContinuousMS: time.continuousMS - age,
-                                              validUntilContinuousMS: time.continuousMS - age + 30000,
+                                              validUntilContinuousMS: time.continuousMS - age + window,
                                               isLowerBound: false) : nil
-            return Session(id: "gemini:" + event.id, alias: alias, name: event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias),
+            let name: String
+            if event.isClaude { name = event.project.map { "Claude · " + $0 } ?? "Claude Code " + alias }
+            else { name = event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias) }
+            return Session(id: Self.rowID(event), alias: alias, name: name,
                            state: fresh ? event.state : .unknown, ageMS: age,
-                           remainingMS: max(0, 30000 - age), statusTiming: timing,
-                           observationContinuity: cli && fresh ? event.observed.bitPattern : nil,
+                           remainingMS: max(0, window - age), statusTiming: timing,
+                           observationContinuity: (cli || event.isClaude) && fresh ? event.observed.bitPattern : nil,
                            geminiDestination: fresh ? event.destination : nil)
         }
         if rows != geminiSessions { geminiSessions = rows }
         return rows.filter { requests.contains($0.id) && $0.state == .needsAttention }.map(\.id)
     }
 
+    private static func rowID(_ event: HookEvent) -> String {
+        event.isClaude ? "claude:" + event.id.dropFirst(7) : "gemini:" + event.id
+    }
+
     public func resetHooks() {
         geminiEvents.removeAll()
+        endedClaude.removeAll()
         geminiSessions = []
         latestGeminiClock = nil
         nextGeminiChange = .infinity
@@ -94,6 +130,7 @@ public final class MonitorStore {
                 Session(id: "sample-2", alias: "CX2", name: "Build", state: .working, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-3", alias: "CX3", name: "Documentation", state: .turnEnded, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-4", alias: "CX4", name: "Review", state: .unknown, ageMS: 0, remainingMS: 0),
+                Session(id: "claude:sample-5", alias: "CL1", name: "Claude · Sample project", state: .working, ageMS: 0, remainingMS: 0),
             ]
         }
     }

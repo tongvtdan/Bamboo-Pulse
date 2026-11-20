@@ -110,8 +110,8 @@ struct StatusDurationPresentationTests {
         store.receive(try data(packet(rows: [row("UNKNOWN")])), at: time(), epoch: 0)
         for session in store.sessions + MonitorStore(synthetic: true).sessions {
             let view = SessionRow(session: session, showAlias: false, viewType: .compact, showStatus: true,
-                                  isSynthetic: session.id.hasPrefix("sample"), isFocused: false, activate: {})
-            #expect(view.subtitle(at: time()) == "Codex · \(session.state.label)")
+                                  isSynthetic: session.id.contains("sample"), isFocused: false, activate: {})
+            #expect(view.subtitle(at: time()) == "\(session.provider) · \(session.state.label)")
         }
     }
 }

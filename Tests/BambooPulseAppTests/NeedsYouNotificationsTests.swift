@@ -93,6 +93,29 @@ struct NeedsYouNotificationsTests {
         #expect(center.removed.contains(identifier))
     }
 
+    @Test func claudeRequestHoldsPastThirtySecondsAndClearsWhenSuperseded() async throws {
+        let (store, notifications, center, _) = make()
+        await notifications.start()
+        await notifications.setEnabled(true)
+        store.fail(.unavailable)
+        func observe(_ event: String, _ extra: [String: Any], at ms: Double) throws {
+            var raw: [String: Any] = ["session_id": "00000000-0000-4000-8000-0000000000c1", "hook_event_name": event, "cwd": "/w/app"]
+            raw.merge(extra) { $1 }
+            let hook = try #require(ClaudeHook.project(try JSONSerialization.data(withJSONObject: raw), event: event, now: ms))
+            notifications.update(hookRequests: store.updateHooks([hook], at: MonitorTime(wallMS: ms, continuousMS: 500 + ms - 100000)))
+        }
+        // Observed 45 s before the notification clock: a held request is still current.
+        try observe("Notification", ["notification_type": "permission_prompt"], at: 100000 - 45000)
+        await settle()
+        let identifier = try #require(center.added.first)
+        #expect(center.kinds == [.claudeInput])
+        #expect(notifications.shouldPresent(identifier: identifier))
+        try observe("PostToolUse", ["tool_name": "Bash"], at: 100000)
+        await settle()
+        #expect(store.sessions.first?.state == .working)
+        #expect(center.removed.contains(identifier))
+    }
+
     @Test func oneEpisodeDeduplicatesAndResolutionRemovesNotification() async throws {
         let (store, notifications, center, _) = make()
         await notifications.start()

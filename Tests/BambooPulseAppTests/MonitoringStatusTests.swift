@@ -105,7 +105,7 @@ struct MonitoringStatusTests {
         store.receive(try data(), at: time(), epoch: 0)
         let status = MonitoringStatus(store: store)
         #expect(status.headline == "Demo mode")
-        #expect(status.inventory == "4 sample sessions")
+        #expect(status.inventory == "5 sample sessions")
         #expect(status.recovery == nil)
         #expect(status.detail.contains("not your live activity"))
         #expect(status.showsPopoverGuidance)

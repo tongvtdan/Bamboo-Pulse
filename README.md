@@ -10,6 +10,8 @@ Gemini CLI can show tool-permission requests and turn endings in source builds. 
 
 Gemini activity in Antigravity IDE is available in source builds through workspace hooks. [Gemini setup and supported states](docs/gemini-monitoring.md).
 
+Claude Code sessions can show Working, Needs you and Turn ended in source builds through user-settings hooks. [Claude Code setup and supported states](docs/claude-code.md).
+
 ## Read the bamboo
 
 In **Normal** layout, each session has a bamboo stalk with three sections. The colored section and underline identify its current state.

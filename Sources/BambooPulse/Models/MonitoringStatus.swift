@@ -8,7 +8,7 @@ struct MonitoringStatus {
     let recovery: String?
     let showsPopoverGuidance: Bool
 
-    let coverage = "Pulse shows supported Codex sessions and Gemini activity from configured Gemini CLI and Antigravity IDE workspaces."
+    let coverage = "Pulse shows supported Codex sessions, Gemini activity from configured Gemini CLI and Antigravity IDE workspaces, and Claude Code sessions once Claude monitoring is enabled."
 
     @MainActor init(store: MonitorStore) {
         showsPopoverGuidance = store.isSynthetic || store.health != .monitoring || store.sessions.isEmpty

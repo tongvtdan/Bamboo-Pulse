@@ -22,13 +22,13 @@ struct MonitorStoreTests {
     @Test func previewIsExplicitAndCannotBecomeLive() throws {
         let store = MonitorStore(synthetic: true)
         #expect(store.health == .synthetic)
-        #expect(store.sessions.count == 4)
+        #expect(store.sessions.count == 5)
         #expect(store.attentionCount == 1)
         store.receive(try data(), at: time(), epoch: 0)
         store.fail(.unavailable)
         store.refresh(at: time(100000))
         #expect(store.health == .synthetic)
-        #expect(store.sessions.count == 4)
+        #expect(store.sessions.count == 5)
     }
 
     @Test func expiresIndividualRowsAndWholeObservation() throws {

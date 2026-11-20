@@ -23,8 +23,22 @@ public struct Session: Identifiable, Sendable, Equatable {
     }
 
     public var title: String { name ?? "Name unavailable" }
-    public var isGemini: Bool { id.hasPrefix("gemini:") }
-    public var provider: String { isGemini ? "Gemini" : "Codex" }
+    public enum Provider: Sendable { case codex, gemini, claude }
+
+    public var source: Provider {
+        id.hasPrefix("gemini:") ? .gemini : id.hasPrefix("claude:") ? .claude : .codex
+    }
+    public var isGemini: Bool { source == .gemini }
+    public var isClaude: Bool { source == .claude }
+    /// Observed through local hooks rather than the Codex feed; independent of feed health.
+    public var isHookObserved: Bool { source != .codex }
+    public var provider: String {
+        switch source {
+        case .codex: "Codex"
+        case .gemini: "Gemini"
+        case .claude: "Claude"
+        }
+    }
 
     public func displaying(_ state: SessionState) -> Session {
         Session(id: id, alias: alias, name: name, state: state, ageMS: ageMS, remainingMS: remainingMS,
