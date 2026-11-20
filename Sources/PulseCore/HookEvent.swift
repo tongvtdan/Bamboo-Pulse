@@ -41,7 +41,7 @@ public struct GeminiDestination: Codable, Equatable, Sendable {
 
 /// Reduces an IDE hook to a provider-scoped pseudonym and an observed state.
 /// Never opens transcriptPath or sends the incoming JSON to the monitor.
-public struct GeminiHook: Codable, Equatable {
+public struct HookEvent: Codable, Equatable {
     let id: String
     let state: SessionState
     let observed: Double
@@ -123,7 +123,7 @@ public struct GeminiHook: Codable, Equatable {
 
 /// A private, nonblocking datagram endpoint. Dropped hooks cannot stall the IDE.
 /// Only the live app holds the lock; crash leftovers are recovered under that lock.
-public final class GeminiHookSocket {
+public final class HookSocket {
     private let fd: Int32
     private let lock: Int32
     private let path: String
@@ -147,7 +147,7 @@ public final class GeminiHookSocket {
         }
     }
 
-    public init?(directory: String = GeminiHookSocket.directory) {
+    public init?(directory: String = HookSocket.directory) {
         guard mkdir(directory, 0o700) == 0 || errno == EEXIST,
               Self.privateNode(directory, S_IFDIR, 0o700) else { return nil }
         let lockPath = directory + "/owner.lock"
@@ -167,7 +167,7 @@ public final class GeminiHookSocket {
         self.lock = lock
     }
 
-    public static func send(_ event: GeminiHook, directory: String = directory) {
+    public static func send(_ event: HookEvent, directory: String = directory) {
         let path = directory + "/events.sock"
         guard event.valid, privateNode(directory, S_IFDIR, 0o700), privateNode(path, S_IFSOCK, 0o600),
               let data = try? JSONEncoder().encode(event), data.count <= packetLimit else { return }
@@ -179,8 +179,8 @@ public final class GeminiHookSocket {
         }
     }
 
-    public func drain() -> [GeminiHook] {
-        var events = [GeminiHook]()
+    public func drain() -> [HookEvent] {
+        var events = [HookEvent]()
         var buffer = [UInt8](repeating: 0, count: Self.packetLimit + 1)
         for _ in 0..<128 {
             let size = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
@@ -189,7 +189,7 @@ public final class GeminiHookSocket {
             let data = Data(buffer.prefix(size))
             guard let fields = try? StrictJSON.object(data) as? [String: Any],
                   Set(fields.keys).subtracting(["destination"]) == ["id", "state", "observed"],
-                  let event = try? JSONDecoder().decode(GeminiHook.self, from: data), event.valid else { continue }
+                  let event = try? JSONDecoder().decode(HookEvent.self, from: data), event.valid else { continue }
             if let target = fields["destination"], !(target is NSNull) {
                 guard let target = target as? [String: Any],
                       Set(target.keys) == ["conversationID", "workspace"] else { continue }

@@ -88,9 +88,9 @@ struct SessionNavigationTests {
         let hooks = try [first, second].map { id in
             let data = try JSONSerialization.data(withJSONObject: ["conversationId": id, "modelName": "gemini-4-hydrogen-medium",
                 "workspacePaths": ["/fixture"], "transcriptPath": "/Users/test/.gemini/antigravity-ide/brain/" + id + "/.system_generated/logs/transcript.jsonl"])
-            return try #require(GeminiHook.project(data, event: "PreInvocation", workspace: "/fixture", home: "/Users/test", now: 100000))
+            return try #require(HookEvent.project(data, event: "PreInvocation", workspace: "/fixture", home: "/Users/test", now: 100000))
         }
-        store.updateGemini(hooks, at: time())
+        store.updateHooks(hooks, at: time())
         var opened: [URL] = []
         let navigation = SessionNavigationController(lookup: { _ in nil },
             geminiLookup: { id in store.sessions.first { $0.id == id } },
@@ -105,7 +105,7 @@ struct SessionNavigationTests {
         try check(#require(store.sessions.first { $0.title == "Gate setup" }), expected: second)
         try check(#require(store.sessions.first { $0.title == "Bar setup" }), expected: first)
         try #require(sqlite3_exec(connection, "UPDATE conversation_summaries SET title=' '", nil, nil, nil) == SQLITE_OK)
-        store.updateGemini(hooks, at: time())
+        store.updateHooks(hooks, at: time())
         for row in store.sessions {
             #expect(row.title == "Gemini chat " + row.alias)
             try check(row, expected: try #require(row.geminiDestination).conversationID)
@@ -118,8 +118,8 @@ struct SessionNavigationTests {
         func observe(model: String = "gemini-4-hydrogen-medium", at ms: Double = 100000) throws {
             let data = try JSONSerialization.data(withJSONObject: ["conversationId": chat, "modelName": model,
                 "workspacePaths": ["/fixture"], "transcriptPath": "/Users/test/.gemini/antigravity-ide/brain/" + chat + "/.system_generated/logs/transcript.jsonl"])
-            let hook = try #require(GeminiHook.project(data, event: "PreInvocation", workspace: "/fixture", home: "/Users/test", now: ms))
-            store.updateGemini([hook], at: time(ms - 100000))
+            let hook = try #require(HookEvent.project(data, event: "PreInvocation", workspace: "/fixture", home: "/Users/test", now: ms))
+            store.updateHooks([hook], at: time(ms - 100000))
         }
         try observe()
         let original = try #require(store.sessions.first)

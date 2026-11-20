@@ -13,7 +13,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
     private var menuBar: MenuBarController?
     private var attention: NeedsYouNotifications?
     private var configuring = false
-    private var geminiSocket: GeminiHookSocket?
+    private var geminiSocket: HookSocket?
     private var observerProcess: Process?
     private let runtime = Bundle.main.url(forResource: "PulseRuntime", withExtension: nil)
     private let source = MonitoringSource.selected()
@@ -36,17 +36,17 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
         if !store.isSynthetic { UNUserNotificationCenter.current().delegate = attention }
         let packaged = runtime != nil && !store.isSynthetic && source == .standalone
         let feed = packaged ? CoordinatorFeed(path: "/tmp/bamboo-pulse-\(getuid())/feed.sock") : CoordinatorFeed()
-        if !store.isSynthetic { geminiSocket = GeminiHookSocket() }
+        if !store.isSynthetic { geminiSocket = HookSocket() }
         driver = MonitorDriver(store: store, feed: feed, onUpdate: { [weak self, weak attention] in
             var requests: [String] = []
             if let self, let socket = self.geminiSocket {
-                requests = self.store.updateGemini(socket.drain(), at: .now)
+                requests = self.store.updateHooks(socket.drain(), at: .now)
             }
-            attention?.update(geminiRequests: requests)
+            attention?.update(hookRequests: requests)
         })
         let navigation = SessionNavigationController(lookup: { try await feed.chatThreadID(for: $0) },
             geminiLookup: { [store] id in
-                store.updateGemini([], at: .now)
+                store.updateHooks([], at: .now)
                 return store.sessions.first { $0.id == id }
             })
         self.navigation = navigation
@@ -259,10 +259,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func willSleep() {
         driver?.stop()
         geminiSocket = nil
-        store.resetGemini()
+        store.resetHooks()
     }
     @objc private func didWake() {
-        if !store.isSynthetic { geminiSocket = GeminiHookSocket() }
+        if !store.isSynthetic { geminiSocket = HookSocket() }
         driver?.start()
     }
 

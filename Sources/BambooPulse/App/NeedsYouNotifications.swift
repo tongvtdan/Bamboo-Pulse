@@ -205,7 +205,7 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
         update()
     }
 
-    func update(geminiRequests: [String] = []) {
+    func update(hookRequests: [String] = []) {
         guard !stopped else { return }
         checkPermissionIfDue()
         if let identifier = testIdentifier, !isCurrent(identifier) {
@@ -218,7 +218,7 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
         for id in stale { active.removeValue(forKey: id) }
         let sessions = policy.update(sessions: store.sessions.filter { !$0.isGemini }, health: store.health,
             generation: store.observationGeneration, epoch: store.epoch, enabled: enabled, synthetic: store.isSynthetic)
-        for sessionID in sessions + (enabled ? geminiRequests : []) {
+        for sessionID in sessions + (enabled ? hookRequests : []) {
             guard let continuity = store.sessions.first(where: { $0.id == sessionID })?.observationContinuity else { continue }
             let identifier = NativeAttentionNotificationCenter.prefix + UUID().uuidString
             active[identifier] = Episode(sessionID: sessionID, generation: store.observationGeneration,
@@ -274,7 +274,7 @@ final class NeedsYouNotifications: NSObject, UNUserNotificationCenterDelegate {
         guard ready, !stopped, !store.isSynthetic, isEnabled, !isRequestingPermission, authorization == .allowed,
               let episode = active[identifier], episode.epoch == store.epoch else { return false }
         if episode.sessionID.hasPrefix("gemini:cli-") {
-            store.updateGemini([], at: now)
+            store.updateHooks([], at: now)
         } else if store.health != .monitoring || episode.generation != store.observationGeneration {
             return false
         }

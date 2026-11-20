@@ -131,9 +131,9 @@ struct MonitoringStatusTests {
         let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(), at: time(), epoch: 0)
         let hook = MonitorTime(wallMS: 100000, continuousMS: 500)
-        let event = try JSONDecoder().decode(GeminiHook.self, from: JSONSerialization.data(withJSONObject:
+        let event = try JSONDecoder().decode(HookEvent.self, from: JSONSerialization.data(withJSONObject:
             ["id": "cli-" + String(repeating: "c", count: 32), "state": "TURN_ENDED", "observed": 99000]))
-        store.updateGemini([event], at: hook)
+        store.updateHooks([event], at: hook)
         store.fail(.stale)
         let status = MonitoringStatus(store: store)
         #expect(status.headline == "Updates paused")

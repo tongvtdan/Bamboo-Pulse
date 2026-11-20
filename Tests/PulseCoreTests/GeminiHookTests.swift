@@ -7,12 +7,12 @@ struct GeminiHookTests {
     let home = "/Users/test"
 
     func event(_ hook: String, model: String = "gemini-4-hydrogen-medium", host: String = "antigravity-ide",
-               chatID: String? = nil, workspace: String = "/fixture", file: String = "transcript.jsonl", idle: Any = true, at time: Double = 1000) throws -> GeminiHook? {
+               chatID: String? = nil, workspace: String = "/fixture", file: String = "transcript.jsonl", idle: Any = true, at time: Double = 1000) throws -> HookEvent? {
         let id = chatID ?? chat
         let raw: [String: Any] = ["modelName": model, "conversationId": id, "fullyIdle": idle,
             "workspacePaths": [workspace], "lastUserInput": "private fixture",
             "transcriptPath": home + "/.gemini/" + host + "/brain/" + id + "/.system_generated/logs/" + file]
-        return GeminiHook.project(try JSONSerialization.data(withJSONObject: raw), event: hook, workspace: "/fixture", home: home, now: time)
+        return HookEvent.project(try JSONSerialization.data(withJSONObject: raw), event: hook, workspace: "/fixture", home: home, now: time)
     }
 
     @Test func requiresModelHostAndExplicitFinalIdle() throws {
@@ -32,8 +32,8 @@ struct GeminiHookTests {
     @MainActor @Test func liveRowsAgeAndRecoverIndependentlyOfCodex() throws {
         let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let working = try #require(try event("PreInvocation"))
-        func update(_ events: [GeminiHook], _ now: Double) {
-            store.updateGemini(events, at: MonitorTime(wallMS: now, continuousMS: now))
+        func update(_ events: [HookEvent], _ now: Double) {
+            store.updateHooks(events, at: MonitorTime(wallMS: now, continuousMS: now))
         }
         update([working], 1000)
         let id = try #require(store.sessions.first?.id)
@@ -56,47 +56,47 @@ struct GeminiHookTests {
     @MainActor @Test func concurrentChatsAndOtherModels() throws {
         let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let time = MonitorTime(wallMS: 1000, continuousMS: 1000)
-        store.updateGemini([try #require(try event("PreInvocation", model: "claude"))], at: time)
+        store.updateHooks([try #require(try event("PreInvocation", model: "claude"))], at: time)
         #expect(store.sessions.isEmpty)
         let events = [try #require(try event("PreInvocation")), try #require(try event("Stop", chatID: UUID().uuidString.lowercased()))]
-        store.updateGemini(events, at: time)
+        store.updateHooks(events, at: time)
         #expect(Set(store.sessions.map(\.id)).count == 2)
         #expect(store.workingCount == 1)
         #expect(store.attentionCount == 0)
         let preview = MonitorStore(synthetic: true)
-        preview.updateGemini(events, at: time)
+        preview.updateHooks(events, at: time)
         #expect(preview.sessions.allSatisfy { !$0.isGemini })
     }
 
     @Test func privateSocketTransportsOnlyProjectedFields() throws {
         let directory = "/private/tmp/gemini-" + UUID().uuidString
         defer { try? FileManager.default.removeItem(atPath: directory) }
-        let socket = try #require(GeminiHookSocket(directory: directory))
-        #expect(GeminiHookSocket(directory: directory) == nil)
+        let socket = try #require(HookSocket(directory: directory))
+        #expect(HookSocket(directory: directory) == nil)
         let working = try #require(try event("PreInvocation"))
         let raw = try JSONEncoder().encode(working)
         #expect(Set((try JSONSerialization.jsonObject(with: raw) as? [String: Any])!.keys) == ["id", "state", "observed", "destination"])
-        GeminiHookSocket.send(working, directory: directory)
+        HookSocket.send(working, directory: directory)
         #expect(socket.drain() == [working])
         var longTarget = working
         longTarget.destination = GeminiDestination(conversationID: chat, workspace: "/" + String(repeating: "a", count: 900))
         #expect(try JSONEncoder().encode(longTarget).count > 512)
-        GeminiHookSocket.send(longTarget, directory: directory)
+        HookSocket.send(longTarget, directory: directory)
         #expect(socket.drain() == [longTarget])
     }
 
     @MainActor @Test func cliEventsUseSourceTimeAndRejectUnrelatedAlerts() throws {
         func hook(_ event: String, type: String = "ToolPermission", stamp: String = "1970-01-01T00:00:01.000Z",
-                  expected: String? = nil, now: Double = 1000) throws -> GeminiHook? {
+                  expected: String? = nil, now: Double = 1000) throws -> HookEvent? {
             let data = try JSONSerialization.data(withJSONObject: ["session_id": chat, "hook_event_name": event,
                 "timestamp": stamp, "notification_type": type, "prompt": "private fixture"])
-            return GeminiHook.projectCLI(data, event: expected ?? event, now: now)
+            return HookEvent.projectCLI(data, event: expected ?? event, now: now)
         }
         let permission = try #require(try hook("Notification"))
         let ended = try #require(try hook("AfterAgent", stamp: "1970-01-01T00:00:02Z", now: 2000))
         // Launch delay: the event is stamped when the hook runs, within the allowed skew.
         #expect(try hook("Notification", now: 4000)?.observed == 4000)
-        #expect(try hook("Notification", now: 1000 + GeminiHook.cliClockSkewMS + 1) == nil)
+        #expect(try hook("Notification", now: 1000 + HookEvent.cliClockSkewMS + 1) == nil)
         #expect(permission.id == ended.id && permission.id != chat)
         #expect(try hook("Notification", expected: "AfterAgent") == nil)
         #expect(try hook("Notification", type: "Other") == nil)
@@ -107,8 +107,8 @@ struct GeminiHookTests {
         }
         #expect(try hook("Notification", stamp: "1970-01-01T01:00:01.000+01:00") == permission)
         let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
-        func update(_ events: [GeminiHook], _ ms: Double) -> [String] {
-            store.updateGemini(events, at: MonitorTime(wallMS: ms, continuousMS: ms))
+        func update(_ events: [HookEvent], _ ms: Double) -> [String] {
+            store.updateHooks(events, at: MonitorTime(wallMS: ms, continuousMS: ms))
         }
         #expect(update([permission], 1001).count == 1)
         #expect(store.attentionCount == 1)
@@ -121,19 +121,19 @@ struct GeminiHookTests {
 
     @MainActor @Test func sameTimestampConflictStaysUnknownUntilNewEvidence() {
         let id = "cli-" + String(repeating: "a", count: 32)
-        let request = GeminiHook(id: id, state: .needsAttention, observed: 1000)
-        let ended = GeminiHook(id: id, state: .turnEnded, observed: 1000)
-        let newer = GeminiHook(id: id, state: .needsAttention, observed: 1001)
+        let request = HookEvent(id: id, state: .needsAttention, observed: 1000)
+        let ended = HookEvent(id: id, state: .turnEnded, observed: 1000)
+        let newer = HookEvent(id: id, state: .needsAttention, observed: 1001)
         let now = MonitorTime(wallMS: 1002, continuousMS: 1002)
         for order in [[request, ended], [ended, request]] {
             for split in [false, true] {
                 let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
-                if split { store.updateGemini([order[0]], at: now) }
-                #expect(store.updateGemini(split ? [order[1]] : order, at: now).isEmpty)
+                if split { store.updateHooks([order[0]], at: now) }
+                #expect(store.updateHooks(split ? [order[1]] : order, at: now).isEmpty)
                 #expect(store.sessions.first?.state == .unknown)
-                #expect(store.updateGemini([request, ended], at: now).isEmpty)
+                #expect(store.updateHooks([request, ended], at: now).isEmpty)
                 #expect(store.sessions.first?.state == .unknown)
-                #expect(store.updateGemini([newer], at: now).count == 1)
+                #expect(store.updateHooks([newer], at: now).count == 1)
                 #expect(store.sessions.first?.state == .needsAttention)
             }
         }
@@ -142,13 +142,13 @@ struct GeminiHookTests {
     @Test func largeCLIFrameRetainsOnlyMetadataAndHonorsLimit() throws {
         var frame = try JSONSerialization.data(withJSONObject: ["session_id": chat, "hook_event_name": "AfterAgent",
             "timestamp": "2026-11-16T00:00:00.123Z", "prompt_response": String(repeating: "x", count: 160_000)])
-        frame.append(Data(repeating: 0x20, count: GeminiHook.cliFrameLimit - frame.count))
-        let event = try #require(GeminiHook.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123))
+        frame.append(Data(repeating: 0x20, count: HookEvent.cliFrameLimit - frame.count))
+        let event = try #require(HookEvent.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123))
         #expect(event.state == .turnEnded)
         #expect(try JSONEncoder().encode(event).count < 512)
         #expect(throws: (any Error).self) { try StrictJSON.object(frame) }
         frame.append(0x20)
-        #expect(GeminiHook.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123) == nil)
+        #expect(HookEvent.projectCLI(frame, event: "AfterAgent", now: 1_794_787_200_123) == nil)
     }
 
     @MainActor @Test func destinationBindsToObservedSessionAndExpires() throws {
@@ -160,11 +160,11 @@ struct GeminiHookTests {
         let query = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
         #expect(query == [URLQueryItem(name: "cascadeId", value: chat), URLQueryItem(name: "path", value: "/fixture")])
         let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
-        store.updateGemini([working], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
+        store.updateHooks([working], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
         let session = try #require(store.sessions.first)
         #expect(session.geminiURL(at: MonitorTime(wallMS: 1001, continuousMS: 1001)) == url)
         #expect(session.geminiURL(at: MonitorTime(wallMS: 31000, continuousMS: 31000)) == nil)
-        store.updateGemini([], at: MonitorTime(wallMS: 31000, continuousMS: 31000))
+        store.updateHooks([], at: MonitorTime(wallMS: 31000, continuousMS: 31000))
         #expect(store.sessions.first?.geminiDestination == nil)
         #expect(session.displaying(.unknown).geminiDestination == nil)
         var forged = working
@@ -173,10 +173,10 @@ struct GeminiHookTests {
         var moved = working
         moved.destination = GeminiDestination(conversationID: chat, workspace: "/other")
         let ambiguous = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
-        ambiguous.updateGemini([working, moved], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
+        ambiguous.updateHooks([working, moved], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
         #expect(ambiguous.sessions.first?.state == .unknown)
         #expect(ambiguous.sessions.first?.geminiDestination == nil)
-        let legacy = try JSONDecoder().decode(GeminiHook.self, from: JSONSerialization.data(withJSONObject:
+        let legacy = try JSONDecoder().decode(HookEvent.self, from: JSONSerialization.data(withJSONObject:
             ["id": working.id, "state": "WORKING", "observed": 1000]))
         #expect(legacy.valid && legacy.destination == nil)
         for workspace in ["relative", "/fixture/../other", "/fixture\n", "/" + String(repeating: "a", count: 1025)] {
@@ -216,10 +216,10 @@ struct GeminiHookTests {
             "transcriptPath": home + "/.gemini/antigravity-ide/brain/" + chat + "/.system_generated/logs/transcript.jsonl"]
         let data = try JSONSerialization.data(withJSONObject: raw)
         // The workspace hook argument is the resolved path (see GeminiWorkspaceHooks).
-        let event = GeminiHook.project(data, event: "PreInvocation", workspace: real.resolvingSymlinksInPath().path,
+        let event = HookEvent.project(data, event: "PreInvocation", workspace: real.resolvingSymlinksInPath().path,
                                        home: home, now: 1000)
         #expect(event?.state == .working)
         #expect(event?.destination?.workspace == reported)
-        #expect(GeminiHook.project(data, event: "PreInvocation", workspace: "/elsewhere", home: home, now: 1000) == nil)
+        #expect(HookEvent.project(data, event: "PreInvocation", workspace: "/elsewhere", home: home, now: 1000) == nil)
     }
 }

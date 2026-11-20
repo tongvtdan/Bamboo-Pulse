@@ -14,10 +14,10 @@ struct BambooPulseApp {
     @MainActor static func main() {
         if CommandLine.arguments.dropFirst().first == "--gemini-cli-hook" {
             let args = CommandLine.arguments
-            if args.count == 3, let data = try? hookInput(limit: GeminiHook.cliFrameLimit),
-               let event = GeminiHook.projectCLI(data, event: args[2],
+            if args.count == 3, let data = try? hookInput(limit: HookEvent.cliFrameLimit),
+               let event = HookEvent.projectCLI(data, event: args[2],
                                                     now: Date().timeIntervalSince1970 * 1000) {
-                GeminiHookSocket.send(event)
+                HookSocket.send(event)
             }
             print("{}")
             return
@@ -26,9 +26,9 @@ struct BambooPulseApp {
             let args = CommandLine.arguments
             if args.count == 3 || args.count == 4,
                let data = try? hookInput(),
-               let event = GeminiHook.project(data, event: args[2], workspace: args.count == 4 ? args[3] : nil, home: NSHomeDirectory(),
+               let event = HookEvent.project(data, event: args[2], workspace: args.count == 4 ? args[3] : nil, home: NSHomeDirectory(),
                                               now: Date().timeIntervalSince1970 * 1000) {
-                GeminiHookSocket.send(event)
+                HookSocket.send(event)
             }
             print("{}")
             return

@@ -77,8 +77,8 @@ struct NeedsYouNotificationsTests {
                 "session_id": "00000000-0000-4000-8000-000000000001", "hook_event_name": event,
                 "notification_type": "ToolPermission", "timestamp": stamp])
             let now = try #require(ISO8601DateFormatter().date(from: stamp)).timeIntervalSince1970 * 1000
-            let hook = try #require(GeminiHook.projectCLI(payload, event: event, now: now))
-            notifications.update(geminiRequests: store.updateGemini([hook], at: time()))
+            let hook = try #require(HookEvent.projectCLI(payload, event: event, now: now))
+            notifications.update(hookRequests: store.updateHooks([hook], at: time()))
         }
         try observe("Notification", stamp: "1970-01-01T00:01:39Z")
         await settle()

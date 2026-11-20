@@ -5,7 +5,7 @@ import Observation
 public final class MonitorStore {
     private var codexSessions: [Session] = []
     private var geminiSessions: [Session] = []
-    @ObservationIgnored private var geminiEvents: [String: GeminiHook] = [:]
+    @ObservationIgnored private var geminiEvents: [String: HookEvent] = [:]
     @ObservationIgnored private var latestGeminiClock: MonitorTime?
     @ObservationIgnored private var nextGeminiChange = Double.infinity
     private let geminiTitles: GeminiTitles
@@ -13,11 +13,11 @@ public final class MonitorStore {
     /// Hook-observed rows (Gemini) are independent of the Codex feed's health.
     public var hookSessions: [Session] { geminiSessions }
 
-    @discardableResult public func updateGemini(_ incoming: [GeminiHook], at time: MonitorTime) -> [String] {
+    @discardableResult public func updateHooks(_ incoming: [HookEvent], at time: MonitorTime) -> [String] {
         guard !isSynthetic else { return [] }
         if let previous = latestGeminiClock, time.wallMS < previous.wallMS ||
             abs((time.wallMS - previous.wallMS) - (time.continuousMS - previous.continuousMS)) > 2500 {
-            resetGemini()
+            resetHooks()
         }
         latestGeminiClock = time
         guard !incoming.isEmpty || time.wallMS >= nextGeminiChange else { return [] }
@@ -32,7 +32,7 @@ public final class MonitorStore {
             if let previous, event.observed == previous.observed {
                 // Equal-time observations cannot resolve conflicting states or destinations.
                 if event.state != previous.state || event.destination != previous.destination {
-                    geminiEvents[event.id] = GeminiHook(id: event.id, state: .unknown, observed: event.observed)
+                    geminiEvents[event.id] = HookEvent(id: event.id, state: .unknown, observed: event.observed)
                 }
                 continue
             }
@@ -64,7 +64,7 @@ public final class MonitorStore {
         return rows.filter { requests.contains($0.id) && $0.state == .needsAttention }.map(\.id)
     }
 
-    public func resetGemini() {
+    public func resetHooks() {
         geminiEvents.removeAll()
         geminiSessions = []
         latestGeminiClock = nil

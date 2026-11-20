@@ -35,14 +35,14 @@ struct GeminiGlobalHooksTests {
             let id = UUID().uuidString.lowercased()
             var raw: [String: Any] = ["conversationId": id, "modelName": "gemini-3-pro",
                 "workspacePaths": [project], "transcriptPath": "/private/tmp/test-home/.gemini/antigravity-ide/brain/" + id + "/.system_generated/logs/transcript.jsonl"]
-            func event() throws -> GeminiHook? {
-                GeminiHook.project(try JSONSerialization.data(withJSONObject: raw), event: "PreInvocation", home: "/tmp/test-home", now: now.wallMS)
+            func event() throws -> HookEvent? {
+                HookEvent.project(try JSONSerialization.data(withJSONObject: raw), event: "PreInvocation", home: "/tmp/test-home", now: now.wallMS)
             }
             let badHome = try JSONSerialization.data(withJSONObject: raw)
-            #expect(GeminiHook.project(badHome, event: "PreInvocation", home: "/Users/other", now: now.wallMS) == nil)
+            #expect(HookEvent.project(badHome, event: "PreInvocation", home: "/Users/other", now: now.wallMS) == nil)
             let working = try #require(try event())
             #expect(working.destination?.workspace == project)
-            store.updateGemini([working], at: now)
+            store.updateHooks([working], at: now)
             raw["workspacePaths"] = [project, "/beta"]
             // Global hooks choose the first root of a multi-root workspace.
             #expect(try event()?.destination?.workspace == project)
