@@ -10,7 +10,7 @@ struct MonitoringStatus {
 
     let coverage = "Pulse shows supported Codex sessions, Gemini activity from configured Gemini CLI and Antigravity IDE workspaces, and Claude Code sessions once Claude monitoring is enabled."
 
-    @MainActor init(store: MonitorStore) {
+    @MainActor init(store: MonitorStore, usesExistingMonitoring: Bool = false) {
         showsPopoverGuidance = store.isSynthetic || store.health != .monitoring || store.sessions.isEmpty
 
         if store.isSynthetic {
@@ -55,7 +55,9 @@ struct MonitoringStatus {
         case .unavailable, .synthetic, .monitoring:
             headline = "Connection unavailable"
             detail = "Pulse can’t get session updates right now."
-            recovery = "Pulse will reconnect automatically when updates are available."
+            recovery = usesExistingMonitoring
+                ? "Check the Codex observer in your existing monitoring service. Pulse reconnects automatically when that service supplies fresh updates."
+                : "Pulse will reconnect automatically when updates are available."
         }
     }
 }

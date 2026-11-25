@@ -1,13 +1,26 @@
 import SwiftUI
 import PulseCore
 
+extension Session {
+    func canOpen(at time: MonitorTime, synthetic: Bool) -> Bool {
+        guard !synthetic else { return false }
+        switch source {
+        case .codex:
+            guard state != .unknown, let timing = statusTiming else { return false }
+            return time.continuousMS >= timing.startedContinuousMS && time.continuousMS < timing.validUntilContinuousMS
+        case .gemini: return geminiURL(at: time) != nil
+        case .claude: return claudeURL(at: time) != nil
+        }
+    }
+}
+
 struct SessionRow: View {
     let session: Session
     let showAlias: Bool
     let viewType: PopoverViewType
     let showStatus: Bool
     let isSynthetic: Bool
-    let isFocused: Bool
+    var isFocused: Bool = false
     let activate: () -> Void
     @State private var isVisible = false
 
@@ -19,30 +32,34 @@ struct SessionRow: View {
     }
 
     private func row(at time: MonitorTime) -> some View {
-        Button(action: activate) {
-            content(at: time)
-                .contentShape(Rectangle())
-                .background(isFocused ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
-                .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(isFocused ? Color.accentColor : .clear, lineWidth: 1.5) }
-        }
-        .buttonStyle(.plain)
-        .disabled(isSynthetic || session.isClaude || (session.isGemini && session.geminiURL(at: time) == nil))
-        .onKeyPress(.return) {
-            guard !isSynthetic, !session.isClaude, !session.isGemini || session.geminiURL(at: time) != nil else { return .ignored }
-            activate()
-            return .handled
+        Group {
+            if session.canOpen(at: time, synthetic: isSynthetic) {
+                Button {
+                    if session.canOpen(at: .now, synthetic: isSynthetic) { activate() }
+                } label: {
+                    content(at: time)
+                        .contentShape(Rectangle())
+                        .background(isFocused ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(isFocused ? Color.accentColor : .clear, lineWidth: 1.5) }
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityAddTraits(isFocused ? .isSelected : [])
+            } else {
+                content(at: time).accessibilityElement(children: .combine)
+            }
         }
         .help("\(session.title) · \(session.provider) · \(session.alias) · \(session.state.label). \(timingHint(at: time))\(actionHint(at: time))")
-
     }
 
     func actionHint(at time: MonitorTime) -> String {
         if isSynthetic { return "Sample session. Opening a real chat is unavailable." }
-        if session.isClaude { return "Continue in the originating Claude Code session." }
-        if session.isGemini {
-            return session.geminiURL(at: time) != nil ? "Open this conversation in Antigravity IDE." : "Continue in the originating Gemini session."
+        let available = session.canOpen(at: time, synthetic: isSynthetic)
+        switch session.source {
+        case .claude: return available ? "Open this conversation in Claude." : "Continue in the originating Claude Code session."
+        case .gemini: return available ? "Open this conversation in Antigravity IDE." : "Continue in the originating Gemini session."
+        case .codex: return available ? "Open this chat in Codex" : "Waiting for a fresh Codex update."
         }
-        return "Open this chat in Codex"
     }
 
     func subtitle(at time: MonitorTime) -> String {

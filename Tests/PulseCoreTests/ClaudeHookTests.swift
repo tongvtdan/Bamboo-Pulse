@@ -50,12 +50,23 @@ struct ClaudeHookTests {
         let event = try #require(try hook("UserPromptSubmit", ["prompt": "secret prompt"]))
         #expect(event.project == "Bamboo-Pulse")
         #expect(event.id.hasPrefix("claude-") && !event.id.contains(session))
+        #expect(event.claudeDestination?.sessionID == session)
         let encoded = try JSONEncoder().encode(event)
         let keys = Set((try JSONSerialization.jsonObject(with: encoded) as? [String: Any])!.keys)
-        #expect(keys == ["id", "state", "observed", "project"])
+        #expect(keys == ["id", "state", "observed", "project", "claudeDestination"])
         let text = String(decoding: encoded, as: UTF8.self)
         #expect(!text.contains("secret") && !text.contains("/Users") && !text.contains("transcript"))
         #expect(event.observed == 1000)
+
+        let ended = try #require(try hook("Stop", at: 1001))
+        #expect(ended.claudeDestination?.sessionID == session)
+
+        let finished = try #require(try hook("SessionEnd", ["reason": "exit"]))
+        #expect(finished.claudeDestination == nil)
+        let finishedEncoded = try JSONEncoder().encode(finished)
+        let finishedKeys = Set((try JSONSerialization.jsonObject(with: finishedEncoded) as? [String: Any])!.keys)
+        #expect(finishedKeys == ["id", "state", "observed", "project"])
+        #expect(!String(decoding: finishedEncoded, as: UTF8.self).contains(session))
     }
 
     @Test func folderNamesAreSanitized() throws {
@@ -79,6 +90,147 @@ struct ClaudeHookTests {
         let event = try #require(try hook("Stop"))
         HookSocket.send(event, directory: directory)
         #expect(socket.drain() == [event])
+    }
+
+    @MainActor @Test func claudeDestinationBindsToObservedSessionAndExpires() throws {
+        let working = try #require(try hook("UserPromptSubmit", at: 1000))
+        let target = try #require(working.claudeDestination)
+        let url = try #require(target.url)
+        #expect(url.absoluteString == "claude://resume?session=" + session)
+
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        let time = { (ms: Double) in MonitorTime(wallMS: ms, continuousMS: ms) }
+        store.updateHooks([working], at: time(1000))
+        let row = try #require(store.sessions.first)
+        #expect(target.rowID == row.id)
+        #expect(row.claudeURL(at: time(1001)) == url)
+        #expect(row.claudeURL(at: time(31000)) == nil)
+        store.updateHooks([], at: time(31000))
+        #expect(store.sessions.first?.claudeDestination == nil)
+        #expect(row.displaying(.unknown).claudeDestination == nil)
+
+        let ask = try #require(try hook("Notification", ["notification_type": "permission_prompt"], at: 32000))
+        store.updateHooks([ask], at: time(32000))
+        #expect(store.sessions.first?.claudeURL(at: time(32000 + 300000)) == url)
+
+        let ended = try #require(try hook("Stop", at: 332001))
+        store.updateHooks([ended], at: time(332001))
+        #expect(store.sessions.first?.claudeURL(at: time(332001 + 599000)) == url)
+
+        let closed = try #require(try hook("SessionEnd", ["reason": "exit"], at: 932000))
+        store.updateHooks([closed], at: time(932000))
+        #expect(store.sessions.isEmpty)
+
+        var forged = working
+        forged.claudeDestination = ClaudeDestination(sessionID: UUID().uuidString.lowercased())
+        #expect(!forged.valid)
+        var uppercase = working
+        uppercase.claudeDestination = ClaudeDestination(sessionID: session.uppercased())
+        #expect(!uppercase.valid)
+        var injected = working
+        injected.claudeDestination = ClaudeDestination(sessionID: session + "?prompt=run")
+        #expect(!injected.valid)
+        var nonClaude = HookEvent(id: String(repeating: "a", count: 32), state: .working, observed: 1000)
+        nonClaude.claudeDestination = target
+        #expect(!nonClaude.valid)
+        var endWithTarget = closed
+        endWithTarget.claudeDestination = target
+        #expect(!endWithTarget.valid)
+
+        let directory = "/private/tmp/claude-dest-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let socket = try #require(HookSocket(directory: directory))
+        HookSocket.send(working, directory: directory)
+        #expect(socket.drain() == [working])
+
+        let conflictA = working
+        var conflictB = working
+        conflictB.claudeDestination = nil
+        let ambiguous = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        ambiguous.updateHooks([conflictA, conflictB], at: time(1000))
+        #expect(ambiguous.sessions.first?.state == .unknown)
+        #expect(ambiguous.sessions.first?.claudeDestination == nil)
+
+        let legacy = try JSONDecoder().decode(HookEvent.self, from: JSONSerialization.data(withJSONObject:
+            ["id": working.id, "state": "WORKING", "observed": 1000]))
+        #expect(legacy.valid && legacy.claudeDestination == nil)
+    }
+
+    @MainActor @Test func transcriptPathAndDestinationPersistAcrossFollowUpHooksAndClearOnSessionEnd() async throws {
+        let config = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: config) }
+        let projects = config.appendingPathComponent("projects")
+        let folder = projects.appendingPathComponent("shared")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent(session + ".jsonl")
+        let titleLine = try JSONSerialization.data(withJSONObject: ["type": "ai-title", "sessionId": session, "aiTitle": "Persistent title"]) + Data([10])
+        try titleLine.write(to: file)
+
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles, claudeProjects: projects)
+        store.setClaudeTitleAccess(true, at: MonitorTime(wallMS: 1000, continuousMS: 1000))
+        let startData = try payload("UserPromptSubmit", ["transcript_path": file.path])
+        let start = try #require(ClaudeHook.project(startData, event: "UserPromptSubmit", now: 1000, titleProjects: projects))
+        store.updateHooks([start], at: MonitorTime(wallMS: 1000, continuousMS: 1000))
+
+        let followUp = HookEvent(id: start.id, state: .working, observed: 1100, project: "Bamboo-Pulse")
+        store.updateHooks([followUp], at: MonitorTime(wallMS: 1100, continuousMS: 1100))
+        await store.refreshClaudeTitles(clock: { MonitorTime(wallMS: 1100, continuousMS: 1100) })
+
+        let row = try #require(store.sessions.first)
+        #expect(row.title == "Persistent title")
+        #expect(row.claudeURL(at: MonitorTime(wallMS: 1100, continuousMS: 1100))?.absoluteString == "claude://resume?session=" + session)
+
+        let end = try #require(try hook("SessionEnd", ["reason": "exit"], at: 1200))
+        store.updateHooks([end], at: MonitorTime(wallMS: 1200, continuousMS: 1200))
+        #expect(store.sessions.isEmpty)
+    }
+
+    @MainActor @Test func sameFolderSessionsKeepSeparateTitlesAcrossToolEventsAndRename() throws {
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        let directory = "/private/tmp/claude-" + UUID().uuidString
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        let socket = try #require(HookSocket(directory: directory))
+        let otherSession = "00000000-0000-4000-8000-0000000000c2"
+
+        func send(_ event: String, _ sessionID: String, _ now: Double, _ title: String? = nil) throws {
+            var fields: [String: Any] = [:]
+            if let title { fields["session_title"] = title }
+            let data = try payload(event, fields, cwd: "/project/modules", session: sessionID)
+            let observation = try #require(ClaudeHook.project(data, event: event, now: now))
+            HookSocket.send(observation, directory: directory)
+        }
+        func drain(_ now: Double) {
+            store.updateHooks(socket.drain(), at: MonitorTime(wallMS: now, continuousMS: now))
+        }
+
+        try send("UserPromptSubmit", session, 1000, "Review offline sync")
+        try send("UserPromptSubmit", otherSession, 1000, "Fix LED timing")
+        drain(1000)
+        let initial = Dictionary(uniqueKeysWithValues: store.sessions.map { ($0.id, $0.title) })
+        #expect(Set(initial.values) == ["Review offline sync", "Fix LED timing"])
+        #expect(store.workingCount == 2)
+
+        try send("PostToolUse", otherSession, 1200)
+        try send("PostToolUse", session, 1200)
+        drain(1200)
+        #expect(Dictionary(uniqueKeysWithValues: store.sessions.map { ($0.id, $0.title) }) == initial)
+
+        try send("UserPromptSubmit", session, 1300, "Review reconnect")
+        try send("UserPromptSubmit", session, 1100, "Old title")
+        drain(1300)
+        let renamed = try #require(store.sessions.first { initial[$0.id] == "Review offline sync" })
+        #expect(renamed.title == "Review reconnect")
+        #expect(store.sessions.first { initial[$0.id] == "Fix LED timing" }?.title == "Fix LED timing")
+    }
+
+    @Test func invalidTitleDoesNotInvalidateActivityOrLeakPrompt() throws {
+        for title in ["   ", "line\nbreak", String(repeating: "a", count: 1025)] {
+            let event = try #require(try hook("UserPromptSubmit", ["session_title": title, "prompt": "private"]))
+            #expect(event.title == nil && event.valid && event.state == .working)
+        }
+        var forged = HookEvent(id: String(repeating: "a", count: 32), state: .working, observed: 1)
+        forged.title = "Wrong provider"
+        #expect(!forged.valid)
     }
 
     @MainActor @Test func needsYouHoldsUntilSupersededAndWorkingExpires() throws {

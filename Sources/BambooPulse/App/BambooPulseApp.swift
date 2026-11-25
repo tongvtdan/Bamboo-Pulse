@@ -26,7 +26,8 @@ struct BambooPulseApp {
             // context, and some exit codes block tools or prompts.
             let args = CommandLine.arguments
             if args.count == 3, let data = drainedHookInput(limit: ClaudeHook.frameLimit),
-               let event = ClaudeHook.project(data, event: args[2], now: Date().timeIntervalSince1970 * 1000) {
+               let event = ClaudeHook.project(data, event: args[2], now: Date().timeIntervalSince1970 * 1000,
+                    titleProjects: UserDefaults.standard.bool(forKey: ClaudeTitleLookup.preferenceKey) ? ClaudeTitleLookup.projects : nil) {
                 HookSocket.send(event)
             }
             return

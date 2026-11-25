@@ -98,6 +98,8 @@ struct MonitoringStatusTests {
         #expect(status.inventory == "1 previous session · status unknown")
         #expect(status.headline == "Connection unavailable")
         #expect(status.recovery?.contains("automatically") == true)
+        let external = MonitoringStatus(store: store, usesExistingMonitoring: true)
+        #expect(external.recovery?.contains("existing monitoring service") == true)
     }
 
     @Test func previewCannotSuggestLiveSetupSucceeded() throws {

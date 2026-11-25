@@ -39,6 +39,34 @@ public struct GeminiDestination: Codable, Equatable, Sendable {
     }
 }
 
+/// A local navigation target carried by Claude Code hooks and retained in memory.
+public struct ClaudeDestination: Codable, Equatable, Sendable {
+    public let sessionID: String
+
+    public init(sessionID: String) {
+        self.sessionID = sessionID
+    }
+
+    public var hookID: String? {
+        guard sessionID.count == 36, let uuid = UUID(uuidString: sessionID),
+              uuid.uuidString.lowercased() == sessionID else { return nil }
+        return ClaudeTitleLookup.hookID(uuid)
+    }
+
+    public var rowID: String? {
+        hookID.map { "claude:" + $0.dropFirst(7) }
+    }
+
+    public var url: URL? {
+        guard hookID != nil else { return nil }
+        var parts = URLComponents()
+        parts.scheme = "claude"
+        parts.host = "resume"
+        parts.queryItems = [URLQueryItem(name: "session", value: sessionID)]
+        return parts.url
+    }
+}
+
 /// Reduces an IDE hook to a provider-scoped pseudonym and an observed state.
 /// Never opens transcriptPath or sends the incoming JSON to the monitor.
 public struct HookEvent: Codable, Equatable {
@@ -48,6 +76,19 @@ public struct HookEvent: Codable, Equatable {
     var destination: GeminiDestination? = nil
     /// Claude Code only: the working directory's last path component, for the row name.
     var project: String? = nil
+
+    /// Optional display metadata from a named Claude Code session.
+    var title: String? = nil
+
+    var claudeTranscriptPath: String? = nil
+
+    var claudeDestination: ClaudeDestination? = nil
+
+    static func displayableTitle(_ title: String) -> Bool {
+        !title.isEmpty && title.utf8.count <= 1024
+            && title == title.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !title.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
 
     /// A folder name safe to display; never a path.
     static func displayableProject(_ value: String) -> Bool {
@@ -128,8 +169,17 @@ public struct HookEvent: Codable, Equatable {
             : cli ? [.turnEnded, .needsAttention] : [.working, .turnEnded, .unknown]
         let hex = digest.utf8.count == 32 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
         guard hex, states.contains(state), observed.isFinite else { return false }
-        if isClaude { return destination == nil && (project.map(Self.displayableProject) ?? true) }
-        return project == nil
+        if isClaude {
+            if let path = claudeTranscriptPath {
+                guard let uuid = ClaudeTitleLookup.session(in: path), ClaudeTitleLookup.hookID(uuid) == id else { return false }
+            }
+            if let destination = claudeDestination {
+                guard state != .unknown, destination.hookID == id, destination.url != nil else { return false }
+            }
+            return destination == nil && (project.map(Self.displayableProject) ?? true)
+                && (title.map(Self.displayableTitle) ?? true)
+        }
+        return project == nil && title == nil && claudeTranscriptPath == nil && claudeDestination == nil
             && (destination == nil || (!cli && state != .unknown && destination?.sessionID == "gemini:" + id && destination?.url != nil))
     }
 }
@@ -201,11 +251,15 @@ public final class HookSocket {
             guard size > 0, size <= Self.packetLimit else { continue }
             let data = Data(buffer.prefix(size))
             guard let fields = try? StrictJSON.object(data) as? [String: Any],
-                  Set(fields.keys).subtracting(["destination", "project"]) == ["id", "state", "observed"],
+                  Set(fields.keys).subtracting(["destination", "project", "title", "claudeTranscriptPath", "claudeDestination"]) == ["id", "state", "observed"],
                   let event = try? JSONDecoder().decode(HookEvent.self, from: data), event.valid else { continue }
             if let target = fields["destination"], !(target is NSNull) {
                 guard let target = target as? [String: Any],
                       Set(target.keys) == ["conversationID", "workspace"] else { continue }
+            }
+            if let target = fields["claudeDestination"], !(target is NSNull) {
+                guard let target = target as? [String: Any],
+                      Set(target.keys) == ["sessionID"] else { continue }
             }
             events.append(event)
         }

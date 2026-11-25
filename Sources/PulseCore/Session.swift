@@ -13,9 +13,20 @@ public struct Session: Identifiable, Sendable, Equatable {
 
     public internal(set) var geminiDestination: GeminiDestination? = nil
 
+    public internal(set) var claudeDestination: ClaudeDestination? = nil
+
     public func geminiURL(at time: MonitorTime) -> URL? {
         guard isGemini, [.working, .turnEnded].contains(state),
               let destination = geminiDestination, destination.sessionID == id,
+              let timing = statusTiming, time.continuousMS.isFinite,
+              time.continuousMS >= timing.startedContinuousMS,
+              time.continuousMS < timing.validUntilContinuousMS else { return nil }
+        return destination.url
+    }
+
+    public func claudeURL(at time: MonitorTime) -> URL? {
+        guard isClaude, [.working, .needsAttention, .turnEnded].contains(state),
+              let destination = claudeDestination, destination.rowID == id,
               let timing = statusTiming, time.continuousMS.isFinite,
               time.continuousMS >= timing.startedContinuousMS,
               time.continuousMS < timing.validUntilContinuousMS else { return nil }
@@ -44,7 +55,8 @@ public struct Session: Identifiable, Sendable, Equatable {
         Session(id: id, alias: alias, name: name, state: state, ageMS: ageMS, remainingMS: remainingMS,
                 statusTiming: state == self.state && state != .unknown ? statusTiming : nil,
                 observationContinuity: state != .unknown ? observationContinuity : nil,
-                geminiDestination: state != .unknown ? geminiDestination : nil)
+                geminiDestination: state != .unknown ? geminiDestination : nil,
+                claudeDestination: state != .unknown ? claudeDestination : nil)
     }
 }
 

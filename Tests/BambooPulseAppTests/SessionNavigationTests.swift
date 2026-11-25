@@ -60,15 +60,24 @@ struct SessionNavigationTests {
         let first = CodexChatLink("codex://threads/11111111-1111-4111-8111-111111111111")!
         var pending: CheckedContinuation<String?, Never>?
         var opens = 0
+        var finishOpen: (@MainActor (String?) -> Void)?
+        var lookups = 0
         let navigation = SessionNavigationController(lookup: { _ in
-            await withCheckedContinuation { pending = $0 }
-        }) { _, completion in opens += 1; completion(nil) }
+            lookups += 1
+            if lookups == 1 { return await withCheckedContinuation { pending = $0 } }
+            return first.threadID
+        }) { _, completion in opens += 1; finishOpen = completion }
         let task = Task { try await navigation.openChat(for: first.sessionID, synthetic: false) }
         while pending == nil { await Task.yield() }
         #expect(!(try await navigation.openChat(for: first.sessionID, synthetic: false)))
         pending?.resume(returning: first.threadID)
         #expect(try await task.value)
-        #expect(opens == 1)
+        #expect(!(try await navigation.openChat(for: first.sessionID, synthetic: false)))
+        #expect(opens == 1 && lookups == 1)
+        finishOpen?(nil)
+        #expect(try await navigation.openChat(for: first.sessionID, synthetic: false))
+        #expect(opens == 2)
+        finishOpen?(nil)
     }
 
     @Test func geminiTitlesAndFallbackOpenTheirOwnConversations() throws {
@@ -142,6 +151,120 @@ struct SessionNavigationTests {
         now = time(30002)
         #expect(!navigation.openGemini(original, synthetic: false))
         #expect(opened.count == 1)
+    }
+
+    @Test func claudeClicksOpenBoundConversationAndRespectPreviewExpirySessionEndAndRepeatedClicks() throws {
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        let chat = "11111111-1111-4111-8111-111111111111"
+        func observe(_ event: String, extra: [String: Any] = [:], at ms: Double) throws {
+            var payload: [String: Any] = ["hook_event_name": event, "session_id": chat, "cwd": "/fixture"]
+            payload.merge(extra) { $1 }
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            let hook = try #require(ClaudeHook.project(data, event: event, now: ms))
+            store.updateHooks([hook], at: time(ms - 100000))
+        }
+
+        try observe("UserPromptSubmit", at: 100000)
+        let original = try #require(store.sessions.first)
+        var opened: [URL] = []
+        var pending: (@MainActor (String?) -> Void)?
+        var now = time()
+        var codexLookups = 0
+        var geminiOpens = 0
+        let navigation = SessionNavigationController(
+            lookup: { _ in codexLookups += 1; return nil },
+            geminiLookup: { _ in nil },
+            geminiOpener: { _, _ in geminiOpens += 1 },
+            claudeLookup: { id in store.sessions.first { $0.id == id } },
+            claudeOpener: { url, completion in opened.append(url); pending = completion },
+            clock: { now })
+
+        #expect(!navigation.openClaude(original, synthetic: true))
+        navigation.activate(original, synthetic: false)
+        #expect(opened.count == 1 && codexLookups == 0 && geminiOpens == 0)
+        #expect(opened[0].absoluteString == "claude://resume?session=" + chat)
+        #expect(!navigation.openClaude(original, synthetic: false))
+        pending?(nil)
+
+        try observe("Notification", extra: ["notification_type": "permission_prompt"], at: 100001)
+        now = time(40001)
+        #expect(navigation.openClaude(original, synthetic: false))
+        pending?(nil)
+
+        try observe("Stop", at: 140002)
+        now = time(40002)
+        #expect(navigation.openClaude(original, synthetic: false))
+        pending?(nil)
+
+        try observe("UserPromptSubmit", at: 140003)
+        now = time(70003)
+        #expect(!navigation.openClaude(original, synthetic: false))
+
+        try observe("UserPromptSubmit", at: 170004)
+        now = time(70004)
+        try observe("SessionEnd", at: 170005)
+        now = time(70005)
+        #expect(!navigation.openClaude(original, synthetic: false))
+        #expect(opened.count == 3)
+    }
+
+    @Test func claudeOpenerRejectsMalformedAndNonResumeURLs() {
+        let chat = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        #expect(ClaudeChatOpener.validatedURL(URL(string: "claude://resume?session=" + chat)!)?.absoluteString == "claude://resume?session=" + chat)
+        for bad in [
+            "claude://new",
+            "claude://resume",
+            "claude://resume?session=" + chat.uppercased(),
+            "claude://resume?session=" + chat + "&extra=1",
+            "claude://resume/extra?session=" + chat,
+            "claude://user@resume?session=" + chat,
+            "claude://resume:80?session=" + chat,
+            "claude://resume?session=" + chat + "#frag",
+            "https://claude.ai/resume?session=" + chat,
+            "claude://resume?session=not-a-uuid",
+        ] {
+            #expect(ClaudeChatOpener.validatedURL(URL(string: bad)!) == nil)
+        }
+    }
+
+    @Test func sessionRowCanOpenAndHintsMatchProviderAndExpiry() throws {
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        let now = time()
+        store.receive(try data(packet()), at: now, epoch: 0)
+        let codexRow = try #require(store.sessions.first { !$0.isHookObserved })
+        let codexView = SessionRow(session: codexRow, showAlias: false, viewType: .normal, showStatus: false, isSynthetic: false, activate: {})
+        #expect(codexRow.canOpen(at: now, synthetic: false))
+        #expect(codexView.actionHint(at: now) == "Open this chat in Codex")
+        #expect(!codexRow.canOpen(at: time(1000), synthetic: false))
+        #expect(!codexView.actionHint(at: time(1000)).contains("Open this chat"))
+
+        let previewView = SessionRow(session: codexRow, showAlias: false, viewType: .normal, showStatus: false, isSynthetic: true, activate: {})
+        #expect(!codexRow.canOpen(at: now, synthetic: true))
+        #expect(previewView.actionHint(at: now) == "Sample session. Opening a real chat is unavailable.")
+
+        let chat = "11111111-1111-4111-8111-111111111111"
+        let claudeData = try JSONSerialization.data(withJSONObject: ["hook_event_name": "UserPromptSubmit", "session_id": chat, "cwd": "/fixture"])
+        let claudeHook = try #require(ClaudeHook.project(claudeData, event: "UserPromptSubmit", now: 100000))
+        store.updateHooks([claudeHook], at: now)
+        let claudeSession = try #require(store.sessions.first { $0.isClaude })
+        let claudeView = SessionRow(session: claudeSession, showAlias: false, viewType: .normal, showStatus: false, isSynthetic: false, activate: {})
+        #expect(claudeSession.canOpen(at: now, synthetic: false))
+        #expect(claudeView.actionHint(at: now) == "Open this conversation in Claude.")
+        #expect(!claudeSession.canOpen(at: time(30001), synthetic: false))
+        #expect(claudeView.actionHint(at: time(30001)) == "Continue in the originating Claude Code session.")
+
+        let geminiData = try JSONSerialization.data(withJSONObject: [
+            "conversationId": chat, "modelName": "gemini-4-hydrogen-medium", "workspacePaths": ["/fixture"],
+            "transcriptPath": "/Users/test/.gemini/antigravity-ide/brain/" + chat + "/.system_generated/logs/transcript.jsonl"
+        ])
+        let geminiHook = try #require(HookEvent.project(geminiData, event: "PreInvocation", workspace: "/fixture", home: "/Users/test", now: 100000))
+        store.updateHooks([geminiHook], at: now)
+        let geminiSession = try #require(store.sessions.first { $0.isGemini })
+        let geminiView = SessionRow(session: geminiSession, showAlias: false, viewType: .normal, showStatus: false, isSynthetic: false, activate: {})
+        #expect(geminiSession.canOpen(at: now, synthetic: false))
+        #expect(geminiView.actionHint(at: now) == "Open this conversation in Antigravity IDE.")
+        #expect(!geminiSession.canOpen(at: time(30001), synthetic: false))
+        #expect(geminiView.actionHint(at: time(30001)) == "Continue in the originating Gemini session.")
     }
 
     @Test func appCommandsKeepSettingsAndQuitWithoutACloseShortcut() {

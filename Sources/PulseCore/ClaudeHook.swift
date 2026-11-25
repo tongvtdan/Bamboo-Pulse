@@ -1,9 +1,8 @@
-import CryptoKit
 import Foundation
 
 /// Reduces a Claude Code command-hook payload to a pseudonymous session, an observed
-/// state and the project folder name. Prompts, tool input and output, messages and
-/// transcript paths are discarded; no file is ever opened.
+/// state, a folder name and an optional session title. When title lookup is enabled,
+/// the hook can also pass the path for this specific session. It never opens the file.
 public enum ClaudeHook {
     /// UserPromptSubmit and PostToolUse frames can carry large prompts and tool output.
     public static let frameLimit = 2 * 1024 * 1024
@@ -15,7 +14,7 @@ public enum ClaudeHook {
     ]
 
     /// `now` is the hook process's clock; Claude Code payloads carry no timestamp.
-    public static func project(_ data: Data, event: String, now: Double) -> HookEvent? {
+    public static func project(_ data: Data, event: String, now: Double, titleProjects: URL? = nil) -> HookEvent? {
         guard now.isFinite, now > 0,
               let object = try? StrictJSON.object(data, byteLimit: frameLimit) as? [String: Any],
               object["hook_event_name"] as? String == event,
@@ -41,9 +40,17 @@ public enum ClaudeHook {
         default: return nil
         }
         let name = URL(fileURLWithPath: cwd).standardizedFileURL.lastPathComponent
-        let digest = SHA256.hash(data: Data(("claude-code/" + uuid.uuidString).utf8)).prefix(16)
-            .map { String(format: "%02x", $0) }.joined()
-        return HookEvent(id: "claude-" + digest, state: state, observed: now,
-                         project: HookEvent.displayableProject(name) ? name : nil)
+        var transcript: String?
+        if state != .unknown, let titleProjects, let path = object["transcript_path"] as? String,
+           ClaudeTitleLookup.session(in: path) == uuid,
+           ClaudeTitleLookup.projectDirectory(for: path, under: titleProjects) != nil {
+            transcript = path
+        }
+        let title = (object["session_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let claudeDestination = state == .unknown ? nil : ClaudeDestination(sessionID: uuid.uuidString.lowercased())
+        return HookEvent(id: ClaudeTitleLookup.hookID(uuid), state: state, observed: now,
+                         project: HookEvent.displayableProject(name) ? name : nil,
+                         title: title.flatMap { HookEvent.displayableTitle($0) ? $0 : nil },
+                         claudeTranscriptPath: transcript, claudeDestination: claudeDestination)
     }
 }

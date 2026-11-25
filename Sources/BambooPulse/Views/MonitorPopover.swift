@@ -9,10 +9,13 @@ struct MonitorPopover: View {
     let closePopover: () -> Void
     let openSettings: () -> Void
     var attention: NeedsYouNotifications? = nil
-    @FocusState private var focusedSessionID: String?
+    @FocusState private var listHasFocus: Bool
+    @State private var selectedSessionID: String?
 
     var body: some View {
         let status = MonitoringStatus(store: store)
+        let now = MonitorTime.now
+        let focusableIDs = store.sessions.filter { $0.canOpen(at: now, synthetic: store.isSynthetic) }.map(\.id)
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
@@ -45,30 +48,39 @@ struct MonitorPopover: View {
             }
             if !store.sessions.isEmpty {
                 ScrollViewReader { proxy in
-                  ScrollView {
-                    VStack(spacing: 0) {
-                        ForEach(store.sessions) { session in
-                            SessionRow(session: session, showAlias: preferences.showAliases, viewType: preferences.viewType,
-                                showStatus: preferences.showSessionStatus,
-                                isSynthetic: store.isSynthetic,
-                                isFocused: focusedSessionID == session.id,
-                                activate: { openSession(session) })
-                                .focused($focusedSessionID, equals: session.id)
-                            if session.id != store.sessions.last?.id { Divider() }
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            ForEach(store.sessions) { session in
+                                SessionRow(session: session, showAlias: preferences.showAliases, viewType: preferences.viewType,
+                                           showStatus: preferences.showSessionStatus, isSynthetic: store.isSynthetic,
+                                           isFocused: listHasFocus && selectedSessionID == session.id,
+                                           activate: { openSession(session) })
+                                    .id(session.id)
+                                if session.id != store.sessions.last?.id { Divider() }
+                            }
                         }
+                        .padding(.horizontal, 2)
                     }
-                    .padding(.horizontal, 2)
-                  }
-                  .frame(height: sessionListHeight)
-                  .onChange(of: focusedSessionID) { _, id in
-                      if let id { proxy.scrollTo(id) }
-                  }
+                    .frame(height: sessionListHeight)
+                    .focusable(!focusableIDs.isEmpty)
+                    .focused($listHasFocus)
+                    .focusEffectDisabled()
+                    .onKeyPress(keys: [.upArrow, .downArrow, .return]) { key in
+                        guard !focusableIDs.isEmpty else { return .ignored }
+                        if key.key == .return {
+                            guard let session = store.sessions.first(where: { $0.id == selectedSessionID }),
+                                  session.canOpen(at: .now, synthetic: store.isSynthetic) else { return .ignored }
+                            openSession(session)
+                        } else {
+                            moveFocus(by: key.key == .downArrow ? 1 : -1, in: focusableIDs)
+                        }
+                        return .handled
+                    }
+                    .onChange(of: selectedSessionID) { _, id in
+                        if let id { proxy.scrollTo(id) }
+                    }
                 }
-                .defaultFocus($focusedSessionID, store.isSynthetic ? nil : store.sessions.first?.id)
-                .onMoveCommand { direction in
-                    if direction == .down { moveFocus(by: 1) }
-                    else if direction == .up { moveFocus(by: -1) }
-                }
+                .defaultFocus($listHasFocus, !focusableIDs.isEmpty)
             }
             Divider()
             VStack(alignment: .leading, spacing: 13) {
@@ -86,17 +98,19 @@ struct MonitorPopover: View {
         .padding(22)
         .frame(width: preferences.viewType.popoverWidth)
         .onExitCommand(perform: closePopover)
-        .onAppear { if !store.isSynthetic { focusedSessionID = store.sessions.first?.id } }
-        .onChange(of: store.sessions.map(\.id)) { _, ids in
-            if let id = focusedSessionID, !ids.contains(id) { focusedSessionID = nil }
+        .onAppear {
+            selectedSessionID = focusableIDs.first
+            listHasFocus = !focusableIDs.isEmpty
+        }
+        .onChange(of: focusableIDs) { _, ids in
+            if !ids.contains(where: { $0 == selectedSessionID }) { selectedSessionID = ids.first }
         }
     }
 
-    private func moveFocus(by offset: Int) {
-        guard !store.isSynthetic, !store.sessions.isEmpty else { return }
-        let ids = store.sessions.map(\.id)
-        let index = focusedSessionID.flatMap { ids.firstIndex(of: $0) }
-        focusedSessionID = ids[index.map { ($0 + offset + ids.count) % ids.count } ?? (offset > 0 ? 0 : ids.count - 1)]
+    private func moveFocus(by offset: Int, in ids: [String]) {
+        guard !ids.isEmpty else { return }
+        let index = selectedSessionID.flatMap { ids.firstIndex(of: $0) }
+        selectedSessionID = ids[index.map { ($0 + offset + ids.count) % ids.count } ?? (offset > 0 ? 0 : ids.count - 1)]
     }
 
     private var sessionListHeight: CGFloat {

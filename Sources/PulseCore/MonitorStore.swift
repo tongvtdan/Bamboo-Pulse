@@ -10,6 +10,45 @@ public final class MonitorStore {
     @ObservationIgnored private var nextGeminiChange = Double.infinity
     @ObservationIgnored private var endedClaude = Set<String>()
     private let geminiTitles: GeminiTitles
+    @ObservationIgnored private let claudeReader: ClaudeTitleReader
+    @ObservationIgnored private var automaticTitles = [String: ClaudeTitleLookup.Snapshot]()
+    @ObservationIgnored private var titleRead: Task<[String: ClaudeTitleLookup.Snapshot], Never>?
+    @ObservationIgnored private var titleEpoch: UInt64 = 0
+    public private(set) var readsClaudeTitles = false
+
+    public func setClaudeTitleAccess(_ enabled: Bool, at time: MonitorTime = .now) {
+        guard !isSynthetic, readsClaudeTitles != enabled else { return }
+        readsClaudeTitles = enabled
+        titleEpoch += 1
+        if !enabled {
+            titleRead?.cancel()
+            titleRead = nil
+            for key in Array(geminiEvents.keys) { geminiEvents[key]?.claudeTranscriptPath = nil }
+            automaticTitles.removeAll()
+            nextGeminiChange = 0
+            updateHooks([], at: time)
+        }
+    }
+
+    public func refreshClaudeTitles(clock: () -> MonitorTime = { .now }) async {
+        guard readsClaudeTitles, titleRead == nil else { return }
+        let epoch = titleEpoch
+        let paths = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+        guard !paths.isEmpty else { return }
+        let read = Task { [claudeReader, automaticTitles] in await claudeReader.read(paths, cached: automaticTitles) }
+        titleRead = read
+        let result = await read.value
+        guard titleEpoch == epoch else { return }
+        titleRead = nil
+        guard !Task.isCancelled, readsClaudeTitles else { return }
+        let active = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+        let titles = result.filter { active.contains($0.key) }
+        if titles != automaticTitles {
+            automaticTitles = titles
+            nextGeminiChange = 0
+            updateHooks([], at: clock())
+        }
+    }
     public var sessions: [Session] { codexSessions + geminiSessions }
     /// Hook-observed rows (Gemini and Claude Code) are independent of the Codex feed's health.
     public var hookSessions: [Session] { geminiSessions }
@@ -42,20 +81,43 @@ public final class MonitorStore {
         var requests = Set<String>()
         geminiEvents = geminiEvents.filter { (0..<Self.retention($0.value)).contains(time.wallMS - $0.value.observed) }
         endedClaude.formIntersection(geminiEvents.keys)
-        for event in incoming {
+        for var event in incoming {
             let age = time.wallMS - event.observed
             let previous = geminiEvents[event.id]
             guard event.valid, (0..<2500).contains(age),
                   event.observed > 0, event.observed >= (previous?.observed ?? 0),
                   previous != nil || geminiEvents.count < 128 else { continue }
+            if !readsClaudeTitles { event.claudeTranscriptPath = nil }
             if let previous, event.observed == previous.observed {
                 // Equal-time observations cannot resolve conflicting states or destinations.
-                if event.state != previous.state || event.destination != previous.destination {
+                if event.state != previous.state || event.destination != previous.destination
+                    || event.claudeDestination != previous.claudeDestination {
+                    let sharedTranscript = event.claudeTranscriptPath == previous.claudeTranscriptPath
+                        ? event.claudeTranscriptPath : nil
                     geminiEvents[event.id] = HookEvent(id: event.id, state: .unknown, observed: event.observed,
-                                                       project: event.project ?? previous.project)
+                                                       project: event.project ?? previous.project,
+                                                       title: previous.title ?? event.title,
+                                                       claudeTranscriptPath: sharedTranscript)
                     endedClaude.remove(event.id)
+                } else if (previous.title == nil && event.title != nil)
+                    || (previous.claudeTranscriptPath == nil && event.claudeTranscriptPath != nil)
+                    || (previous.claudeDestination == nil && event.claudeDestination != nil) {
+                    var merged = previous
+                    merged.title = event.title ?? previous.title
+                    merged.claudeTranscriptPath = readsClaudeTitles
+                        ? (event.claudeTranscriptPath ?? previous.claudeTranscriptPath) : nil
+                    merged.claudeDestination = event.claudeDestination ?? previous.claudeDestination
+                    geminiEvents[event.id] = merged
                 }
                 continue
+            }
+            // Tool and status hooks can omit metadata carried by an earlier hook.
+            if event.isClaude && event.state != .unknown {
+                event.title = event.title ?? previous?.title
+                if readsClaudeTitles {
+                    event.claudeTranscriptPath = event.claudeTranscriptPath ?? previous?.claudeTranscriptPath
+                }
+                event.claudeDestination = event.claudeDestination ?? previous?.claudeDestination
             }
             if event.state != .unknown || previous != nil {
                 if event.state == .needsAttention {
@@ -66,6 +128,10 @@ public final class MonitorStore {
                 if event.isClaude && event.state == .unknown { endedClaude.insert(event.id) }
                 else { endedClaude.remove(event.id) }
             }
+        }
+        if !automaticTitles.isEmpty {
+            let active = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+            automaticTitles = automaticTitles.filter { active.contains($0.key) }
         }
         nextGeminiChange = .infinity
         let titles = geminiTitles.lookup(geminiEvents.values.compactMap(\.destination))
@@ -83,13 +149,16 @@ public final class MonitorStore {
                                               validUntilContinuousMS: time.continuousMS - age + window,
                                               isLowerBound: false) : nil
             let name: String
-            if event.isClaude { name = event.project.map { "Claude · " + $0 } ?? "Claude Code " + alias }
-            else { name = event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias) }
+            if event.isClaude {
+                name = event.title ?? event.claudeTranscriptPath.flatMap { automaticTitles[$0]?.title }
+                    ?? event.project.map { "Claude · " + $0 } ?? "Claude Code " + alias
+            } else { name = event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias) }
             return Session(id: Self.rowID(event), alias: alias, name: name,
                            state: fresh ? event.state : .unknown, ageMS: age,
                            remainingMS: max(0, window - age), statusTiming: timing,
                            observationContinuity: (cli || event.isClaude) && fresh ? event.observed.bitPattern : nil,
-                           geminiDestination: fresh ? event.destination : nil)
+                           geminiDestination: fresh ? event.destination : nil,
+                           claudeDestination: fresh ? event.claudeDestination : nil)
         }
         if rows != geminiSessions { geminiSessions = rows }
         return rows.filter { requests.contains($0.id) && $0.state == .needsAttention }.map(\.id)
@@ -100,6 +169,10 @@ public final class MonitorStore {
     }
 
     public func resetHooks() {
+        titleRead?.cancel()
+        titleRead = nil
+        titleEpoch += 1
+        automaticTitles.removeAll()
         geminiEvents.removeAll()
         endedClaude.removeAll()
         geminiSessions = []
@@ -119,7 +192,9 @@ public final class MonitorStore {
     @ObservationIgnored private var ageFloor: Double = 0
     @ObservationIgnored private var continuitySequence: UInt64 = 0
 
-    public init(synthetic: Bool = false, geminiTitleDatabase: URL? = nil) {
+    public init(synthetic: Bool = false, geminiTitleDatabase: URL? = nil,
+                claudeProjects: URL = ClaudeTitleLookup.projects) {
+        claudeReader = ClaudeTitleReader(projects: claudeProjects)
         geminiTitles = GeminiTitles(database: geminiTitleDatabase ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db"))
         isSynthetic = synthetic
@@ -130,7 +205,7 @@ public final class MonitorStore {
                 Session(id: "sample-2", alias: "CX2", name: "Build", state: .working, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-3", alias: "CX3", name: "Documentation", state: .turnEnded, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-4", alias: "CX4", name: "Review", state: .unknown, ageMS: 0, remainingMS: 0),
-                Session(id: "claude:sample-5", alias: "CL1", name: "Claude · Sample project", state: .working, ageMS: 0, remainingMS: 0),
+                Session(id: "claude:sample-5", alias: "CL1", name: "Review offline sync", state: .working, ageMS: 0, remainingMS: 0),
             ]
         }
     }
