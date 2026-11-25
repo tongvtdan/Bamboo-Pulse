@@ -273,15 +273,7 @@ class CohortWriter:
             fcntl.flock(self.lock, fcntl.LOCK_UN)
 
 
-def prepare_launch_source(path, dry_run=False):
-    """Only the launcher, after full quit, can move to a new app generation."""
-    path = Path(path)
-    if path.with_name('conflict.json').exists():
-        raise ValueError('unobserved transport requires reviewed recovery')
-    try:
-        value = private_read(path)
-    except FileNotFoundError:
-        return
+def closed_generation_pids(value):
     if not isinstance(value, dict):
         raise ValueError('reviewed source migration required')
     slots = slot_state(value)
@@ -308,17 +300,49 @@ def prepare_launch_source(path, dry_run=False):
             raise ValueError('prior incomplete capture needs review')
         sources.add(item['source_id'])
         old[item['pid']] = item['birth'];old[item['child_pid']] = item['child_birth']
+    return old
+
+
+def prune_archives(path):
+    prefix = path.name + '.previous-'
+    candidates = [p for p in path.parent.glob(prefix + '*') if hex_id(p.name[len(prefix):])]
+    if len(candidates) < 32:
+        return
+    archives = []
+    for candidate in candidates:
+        try:
+            info = candidate.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                continue
+            value = private_read(candidate)
+            closed_generation_pids(value)
+            if candidate.name == prefix + value['source_id']:
+                archives.append((info.st_mtime_ns, candidate))
+        except (OSError, ValueError):
+            continue
+    if len(archives) >= 32:
+        for _, stale in sorted(archives)[:-16]:
+            stale.unlink()
+
+
+def prepare_launch_source(path, dry_run=False):
+    """Only the launcher, after full quit, can move to a new app generation."""
+    path = Path(path)
+    if os.path.lexists(path.with_name('conflict.json')):
+        raise ValueError('unobserved transport requires reviewed recovery')
+    try:
+        value = private_read(path)
+    except FileNotFoundError:
+        return
+    old = closed_generation_pids(value)
     current = births(old)
     if any(current.get(pid) == expected for pid, expected in old.items()):
         raise ValueError('previous app transport still alive')
-    if not hex_id(value.get('source_id')):
-        raise ValueError('invalid prior generation')
     archive = path.with_name(path.name + '.previous-' + value['source_id'])
-    if archive.exists():
+    if os.path.lexists(archive):
         raise ValueError('generation archive conflict')
-    if len(list(path.parent.glob(path.name + '.previous-*'))) >= 32:
-        raise ValueError('pilot archive capacity exceeded')
     if not dry_run:
+        prune_archives(path)
         os.replace(path, archive)
 
 

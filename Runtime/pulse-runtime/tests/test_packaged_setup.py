@@ -1,7 +1,9 @@
 """Run against a staged payload, using disposable homes and local fixture sockets."""
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import sqlite3
 import uuid
@@ -26,6 +28,39 @@ class FreshSetupTests(unittest.TestCase):
         self.cli = self.home / 'codex'
         self.cli.write_bytes(b'fixture')
         self.cli.chmod(0o700)
+
+    @contextmanager
+    def running_monitor(self):
+        program = 'import sys;sys.path.insert(0,sys.argv[1]);import monitor;monitor.run(*sys.argv[2:])'
+        command = [str(payload / 'python/bin/python3'), '-I', '-S', '-B', '-c', program,
+                   str(payload / 'status-service'), str(self.home), str(self.home / 'pulse/feed.sock'),
+                   str(self.home / 'events/events.sock')]
+        with subprocess.Popen(command) as child:
+            try:
+                yield child
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                child.wait(timeout=3)
+
+    def query_monitor(self, method, params):
+        request = json.dumps(dict(id='fixture', method=method, params=params)).encode() + b'\n'
+        deadline = time.monotonic() + 3
+        while True:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(2)
+                try:
+                    client.connect(str(self.home / 'pulse/feed.sock'))
+                except (FileNotFoundError, ConnectionRefusedError):
+                    if time.monotonic() >= deadline:
+                        self.fail('packaged monitor did not start')
+                    time.sleep(.03)
+                    continue
+                client.sendall(request)
+                with client.makefile('rb') as stream:
+                    response = json.loads(stream.readline(131073))
+            self.assertEqual(response['id'], 'fixture')
+            return response['result']
 
     def test_install_repeat_remove_preserve_user_config(self):
         hooks = self.setup.targets['hooks']
@@ -190,37 +225,43 @@ class FreshSetupTests(unittest.TestCase):
         self.assertFalse(self.setup.targets['hooks'].exists())
 
     def test_attention_and_navigation_require_fresh_matching_observation(self):
-        from monitor import Monitor
+        from desktop_cohort import private_write
         from model import identifier
         thread = str(uuid.uuid4())
         codex = self.home / '.codex'
         source = self.home / 'Library/Application Support/BambooPulse/Observer/desktop.json'
         source.parent.mkdir(parents=True, mode=0o700)
         codex.mkdir(exist_ok=True)
-        with sqlite3.connect(codex / 'state_5.sqlite') as db:
+        with closing(sqlite3.connect(codex / 'state_5.sqlite')) as db:
             db.execute('create table threads(id,title,source,archived,agent_role,agent_path,thread_source)')
             db.execute("insert into threads values(?, 'Fixture', 'vscode', 0, null, null, 'user')", (thread,))
             db.execute('create table thread_spawn_edges(parent_thread_id,child_thread_id)')
+            db.commit()
         session = identifier(thread)
         row = {'session_id': session, 'turn_id': identifier('turn'), 'request_id': identifier('request')}
         observation = dict(version=1, source_id='a'*32, pid=os.getpid(), sequence=1,
                            timestamp_ms=int(time.time()*1000), available=True, pending=[row])
-        source.write_text(json.dumps(observation))
-        source.chmod(0o600)
-        monitor = Monitor(self.home)
-        def query(method, params):
-            return json.loads(monitor.respond(dict(id='fixture', method=method, params=params)))['result']
-        result = query('getActivityNow', {})
-        self.assertEqual(result['sessions'][0]['state'], 'NEEDS_ATTENTION')
-        self.assertEqual(query('getActivityChatLink', {'session_id': session})['thread_id'], thread)
-        source.unlink()
-        self.assertFalse(query('getActivityNow', {})['monitoring_available'])
-        self.assertIsNone(query('getActivityChatLink', {'session_id': session})['thread_id'])
+        private_write(source, observation)
+        with self.running_monitor():
+            result = self.query_monitor('getActivityNow', {})
+            self.assertEqual(result['sessions'][0]['state'], 'NEEDS_ATTENTION')
+            self.assertEqual(self.query_monitor('getActivityChatLink', {'session_id': session})['thread_id'], thread)
+            source.unlink()
+            result = self.query_monitor('getActivityNow', {})
+            self.assertFalse(result['monitoring_available'])
+            self.assertEqual(result['sessions'], [])
+            self.assertIsNone(self.query_monitor('getActivityChatLink', {'session_id': session})['thread_id'])
+            private_write(source, {**observation, 'sequence': 2, 'timestamp_ms': int(time.time()*1000), 'pending': []})
+            recovered = self.query_monitor('getActivityNow', {})
+            self.assertTrue(recovered['monitoring_available'])
+            self.assertEqual(recovered['sessions'], [])
 
     def test_only_desktop_child_enters_observer(self):
         import desktop_bridge
         with patch.dict(os.environ, {'BAMBOOX_PERMISSION_APP_PID': str(os.getppid()),
-                                     'BAMBOOX_PERMISSION_COHORT': 'a' * 32}), \
+                                     'BAMBOOX_PERMISSION_COHORT': 'a' * 32,
+                                     'BAMBOOX_PERMISSION_APP_BIRTH': 'b' * 32}), \
+                patch.object(desktop_bridge.observer, 'birth', return_value='b' * 32), \
                 patch.object(desktop_bridge.observer, 'main') as enter:
             desktop_bridge.main()
             enter.assert_called_once()
@@ -244,7 +285,6 @@ class FreshSetupTests(unittest.TestCase):
             try:
                 proc.stdin.write(json.dumps(request) + '\n')
                 proc.stdin.flush()
-                import select
                 self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
                 self.assertIn('result', json.loads(proc.stdout.readline()))
             finally:
@@ -254,32 +294,62 @@ class FreshSetupTests(unittest.TestCase):
         self.assertFalse(source.with_name('writer.lock').exists())
         self.assertFalse(source.with_name('conflict.json').exists())
 
-    def test_packaged_monitor_recovers_after_kill(self):
-        endpoint = self.home / 'pulse/feed.sock'
-        events = self.home / 'events/events.sock'
-        program = 'import sys,pathlib;sys.path.insert(0,sys.argv[1]);import monitor;monitor.run(*sys.argv[2:])'
-        for attempt in range(2):
-            child = subprocess.Popen([str(payload/'python/bin/python3'), '-I', '-S', '-B', '-c',
-                                      program, str(payload/'status-service'), str(self.home), str(endpoint), str(events)])
+    def test_packaged_stdio_handshake_and_clean_retirement(self):
+        from desktop_cohort import birth, initialize_launch_source, private_read
+        source = self.home / 'desktop.json'
+        cohort, parent = uuid.uuid4().hex, os.getpid()
+        app_birth = birth(parent)
+        initialize_launch_source(source, cohort, parent, app_birth)
+        codex = self.home / '.codex'
+        codex.mkdir()
+        env = {'HOME': str(self.home), 'CODEX_HOME': str(codex), 'PATH': '/usr/bin:/bin',
+               'BAMBOOX_PERMISSION_SOURCE': str(source), 'BAMBOOX_PERMISSION_COHORT': cohort,
+               'BAMBOOX_PERMISSION_APP_PID': str(parent), 'BAMBOOX_PERMISSION_APP_BIRTH': app_birth}
+        command = [str(payload / 'status-service/codex-desktop-wrapper'), 'app-server',
+                   '--listen', 'stdio://', '--analytics-default-enabled']
+
+        def wait_for_writer(pid, closed):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                writers = private_read(source)['writers']
+                if (len(writers) == 1 and writers[0]['child_pid'] == pid
+                        and writers[0]['available'] and writers[0]['closed'] == closed
+                        and writers[0]['pending'] == []):
+                    return
+                time.sleep(.05)
+            self.fail('packaged observer did not publish the expected writer state')
+
+        with subprocess.Popen(command, cwd=self.home, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
             try:
-                for _ in range(100):
-                    try:
-                        with socket.socket(socket.AF_UNIX) as client:
-                            client.settimeout(1)
-                            client.connect(str(endpoint))
-                            client.sendall(b'{"id":"fixture","method":"getActivityNow","params":{}}\n')
-                            response = json.loads(client.makefile('rb').readline())
-                        break
-                    except (FileNotFoundError, ConnectionRefusedError):
-                        time.sleep(.03)
-                else:
-                    self.fail('monitor did not respond')
-                self.assertEqual(response['id'], 'fixture')
-                self.assertFalse(response['result']['monitoring_available'])
-                self.assertIsNone(response['result']['bar'])
+                request = {'id': 1, 'method': 'initialize',
+                           'params': {'clientInfo': {'name': 'pulse_fixture', 'version': '1'}}}
+                child.stdin.write(json.dumps(request).encode() + b'\n')
+                child.stdin.flush()
+                self.assertTrue(select.select([child.stdout], [], [], 10)[0])
+                reply = json.loads(child.stdout.readline(65536))
+                self.assertEqual(reply.get('id'), 1)
+                self.assertIn('result', reply)
+                wait_for_writer(child.pid, closed=False)
             finally:
-                child.kill() if attempt == 0 else child.terminate()
-                child.wait(timeout=3)
+                child.terminate()
+                try:
+                    child.wait(timeout=6)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+            wait_for_writer(child.pid, closed=True)
+        self.assertFalse(source.with_name('conflict.json').exists())
+
+    def test_packaged_monitor_recovers_after_kill(self):
+        for attempt in range(2):
+            with self.running_monitor() as child:
+                result = self.query_monitor('getActivityNow', {})
+                self.assertFalse(result['monitoring_available'])
+                self.assertIsNone(result['bar'])
+                if attempt == 0:
+                    child.kill()
+                    child.wait(timeout=3)
 
 
 if __name__ == '__main__':

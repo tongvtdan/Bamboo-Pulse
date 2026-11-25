@@ -36,17 +36,23 @@ class Monitor:
         now = int(time.monotonic() * 1000)
         wall = int(time.time() * 1000)
         visible = self.catalog.snapshot(now)
-        for key in list(self.reducer.sessions):
-            if visible is None or key[1] not in visible:
-                del self.reducer.sessions[key]
+        if visible is not None:
+            for key in list(self.reducer.sessions):
+                if key[1] not in visible:
+                    del self.reducer.sessions[key]
         self.permissions.poll(self.catalog.permission_owners(now), wall, now)
         value = self.snapshot.capture(self.reducer, self.catalog, now, wall,
                                       self.reducer.snapshot(now, wall),
                                       self.reducer.activity_snapshot(now, wall), include_chat_links=True)
         deadline = self.permissions.tracker.deadline
-        value['monitoring_available'] = value['monitoring_available'] and deadline is not None and now < deadline
-        if not value['monitoring_available']:
-            value['sessions'] = []
+        if value['monitoring_available'] and deadline is not None:
+            # The packet timestamp precedes the database reads, so its validity starts at now.
+            valid_for = min(value['valid_for_ms'], deadline - now)
+            if int(time.monotonic() * 1000) < now + valid_for:
+                value['valid_for_ms'] = valid_for
+                return value
+        value['monitoring_available'] = False
+        value['sessions'] = []
         return value
 
     def event(self, raw):

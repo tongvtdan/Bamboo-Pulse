@@ -27,7 +27,8 @@ APPROVALS = frozenset(('item/commandExecution/requestApproval',
 INTERACTIVE = frozenset(('item/tool/requestUserInput', 'tool/requestUserInput', 'mcpServer/elicitation/request'))
 MAX_LINE = 8 * 1024 * 1024
 MAX_FILE = 65536
-QUEUE_WAIT = .25  # Bounded backpressure; actual timeout still latches UNKNOWN.
+QUEUE_WAIT = 2.0  # Absorbs large thread/resume bursts; actual timeout still latches UNKNOWN.
+PARTIAL_GRACE = 1.0  # Bounded grace for multi-chunk >64 KiB JSON-RPC frames within LEASE_MS.
 
 
 def rpc_id(value):
@@ -132,6 +133,7 @@ def observe_stream(inbox, failed, stopped, path, source_id, cohort=None, ended=N
                    unavailable_committed=None, retirement_committed=None, diagnostics=None):
     state, sequence, last_publish = Pending(), 0, 0
     last_available = None
+    incomplete_since = None
     diagnostics = diagnostics or Diagnostics(path, cohort.source_id if cohort else source_id)
     def report(reason=None, side='none', latched=False):
         if reason is None:
@@ -172,8 +174,21 @@ def observe_stream(inbox, failed, stopped, path, source_id, cohort=None, ended=N
                 report()
             if not cohort and path.with_name('conflict.json').exists():
                 state.fail('SOURCE_CONFLICT')
-            available = (state.available and not state.buffer and not state.client_buffer
-                         and inbox.empty() and not (ended and ended.is_set()))
+            healthy = state.available and not (ended and ended.is_set())
+            complete = not state.buffer and not state.client_buffer and inbox.empty()
+            if not healthy:
+                available = False
+                incomplete_since = None
+            elif complete:
+                available = True
+                incomplete_since = None
+            else:
+                now_mono = time.monotonic()
+                if incomplete_since is None:
+                    incomplete_since = now_mono
+                if last_available is True and now_mono - incomplete_since < PARTIAL_GRACE:
+                    continue
+                available = False
             # Availability changes must not wait for the steady-state heartbeat.
             if available == last_available and time.monotonic() - last_publish < .25:
                 continue
@@ -294,7 +309,9 @@ class ExitWatch:
         self.exited = (event.ident == self.pid and event.filter == select.KQ_FILTER_PROC and
                        not event.flags & select.KQ_EV_ERROR and event.fflags & required == required and
                        (os.WIFEXITED(event.data) or os.WIFSIGNALED(event.data)))
-        return self.exited and os.WIFEXITED(event.data) and os.WEXITSTATUS(event.data) == 0
+        clean = (os.WIFEXITED(event.data) and os.WEXITSTATUS(event.data) in (0, 128 + signal.SIGTERM)
+                 or os.WIFSIGNALED(event.data) and os.WTERMSIG(event.data) == signal.SIGTERM)
+        return self.exited and clean
 
     def close(self):
         self.queue.close()
@@ -335,7 +352,7 @@ def observe_runtime(path, runtime_pid, input_writer, output_reader, ready_writer
         if not select.select([commit_reader], [], [], 5)[0] or os.read(commit_reader, 1) != b'1':
             raise ValueError('runtime handoff unavailable')
         os.close(commit_reader)
-        inbox, failed, stopped = queue.Queue(maxsize=32), FailureSignal(), threading.Event()
+        inbox, failed, stopped = queue.Queue(maxsize=256), FailureSignal(), threading.Event()
         ended, clean_exit, ingress_stop = FailureSignal(), threading.Event(), threading.Event()
         drained, exited = threading.Event(), threading.Event()
         unavailable_committed, retirement_committed = threading.Event(), threading.Event()
@@ -514,6 +531,15 @@ def register_observer(path):
     return cohort, source_id, Diagnostics(path, cohort.source_id if cohort else source_id)
 
 
+def valid_listen_args(server_args):
+    for index, arg in enumerate(server_args):
+        if arg.startswith('--listen=') and arg != '--listen=stdio://':
+            return False
+        if arg == '--listen' and (index + 1 >= len(server_args) or server_args[index + 1] != 'stdio://'):
+            return False
+    return True
+
+
 def main():
     args = sys.argv[1:]
     path_text = os.environ.get('BAMBOOX_PERMISSION_SOURCE')
@@ -521,8 +547,7 @@ def main():
     server_args = args[server_index + 1:] if server_index is not None else []
     if (server_index is None or not path_text or
             (server_args and not server_args[0].startswith('-')) or
-            any(arg.startswith('--listen=') and arg != '--listen=stdio://' for arg in server_args) or
-            ('--listen' in server_args and server_args[server_args.index('--listen') + 1:] != ['stdio://'])):
+            not valid_listen_args(server_args)):
         os.execv(REAL_CLI, [REAL_CLI, *args])
     path = Path(path_text)
     # The reviewed installer owns directory creation; unsafe/missing paths disable
