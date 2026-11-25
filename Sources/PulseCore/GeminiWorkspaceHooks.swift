@@ -8,19 +8,34 @@ public struct GeminiWorkspaceHooks {
     public let contents: Data
     private let directory: URL
     private let file: URL
+    private let workspace: URL
 
     public init(workspace: URL, executable: URL) throws {
+        self.workspace = workspace
         directory = workspace.resolvingSymlinksInPath().appendingPathComponent(".agents")
         file = directory.appendingPathComponent("hooks.json")
-        func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        let binary = quote(executable.path)
-        let argument = quote(workspace.resolvingSymlinksInPath().path)
+        contents = try Self.contents(workspace: workspace, executable: executable.path)
+    }
+
+    private static func contents(workspace: URL, executable: String) throws -> Data {
+        let binary = ShellQuote.quote(executable)
+        let argument = ShellQuote.quote(workspace.resolvingSymlinksInPath().path)
         var hooks: [String: [[String: Any]]] = [:]
         for event in ["PreInvocation", "Stop"] {
             hooks[event] = [["type": "command", "timeout": 2, "command": binary + " --gemini-hook " + event + " " + argument]]
         }
-        contents = try JSONSerialization.data(withJSONObject: ["bamboo-pulse-gemini": hooks],
-                                              options: [.sortedKeys, .prettyPrinted])
+        return try JSONSerialization.data(withJSONObject: ["bamboo-pulse-gemini": hooks],
+                                          options: [.sortedKeys, .prettyPrinted])
+    }
+
+    /// Bytes Pulse generated for this workspace from any executable path.
+    private func isPulseFile(_ data: Data) -> Bool {
+        if data == contents { return true }
+        guard let object = try? StrictJSON.object(data) as? [String: Any],
+              let group = object["bamboo-pulse-gemini"] as? [String: Any],
+              let entries = group["Stop"] as? [[String: Any]], let command = entries.first?["command"] as? String,
+              let path = ShellQuote.splitQuotedPrefix(command)?.path, path.hasPrefix("/") else { return false }
+        return (try? Self.contents(workspace: workspace, executable: path)) == data
     }
 
     public func status() throws -> Status {
@@ -44,8 +59,10 @@ public struct GeminiWorkspaceHooks {
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
               info.st_mode & 0o022 == 0 else { throw POSIXError(.EACCES) }
-        guard info.st_size == contents.count else { return .occupied }
-        return try handle.read(upToCount: contents.count + 1) == contents ? .installed : .occupied
+        guard info.st_size <= 65536 else { return .occupied }
+        let data = try handle.read(upToCount: 65537) ?? Data()
+        // `installed` also covers a file written by Pulse at a previous location, so it can be removed.
+        return isPulseFile(data) ? .installed : .occupied
     }
 
     public func install() throws {

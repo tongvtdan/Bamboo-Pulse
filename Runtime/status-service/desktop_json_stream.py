@@ -182,7 +182,7 @@ class JsonFrames:
                     self.nodes += 1
                     if self.nodes > self.MAX_NODES:
                         raise FrameError('FRAME_LIMIT')
-                self.keep = self.key or (self.spec is not None and self.spec is not PRESENT)
+                self.keep = (self.key and top['spec'] is not None) or (self.spec is not None and self.spec is not PRESENT)
                 self.token, self.parts, self.token_size = 'string', [], 0
                 self.string_buffer = io.BytesIO() if self.keep else None
                 self._append('"')

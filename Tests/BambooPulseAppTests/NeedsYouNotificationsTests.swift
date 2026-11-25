@@ -42,7 +42,7 @@ private final class FakeAttentionCenter: AttentionNotificationCenter {
 @Suite("Needs you notifications") @MainActor
 struct NeedsYouNotificationsTests {
     private func make(synthetic: Bool = false) -> (MonitorStore, NeedsYouNotifications, FakeAttentionCenter, UserDefaults) {
-        let store = MonitorStore(synthetic: synthetic), center = FakeAttentionCenter()
+        let store = MonitorStore(synthetic: synthetic, geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-test-" + UUID().uuidString)!
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }, openPulse: {})
         return (store, notifications, center, defaults)
@@ -76,8 +76,9 @@ struct NeedsYouNotificationsTests {
             let payload = try JSONSerialization.data(withJSONObject: [
                 "session_id": "00000000-0000-4000-8000-000000000001", "hook_event_name": event,
                 "notification_type": "ToolPermission", "timestamp": stamp])
-            let hook = try #require(GeminiHook.projectCLI(payload, event: event))
-            notifications.update(geminiRequests: store.updateGemini([hook], at: time()))
+            let now = try #require(ISO8601DateFormatter().date(from: stamp)).timeIntervalSince1970 * 1000
+            let hook = try #require(HookEvent.projectCLI(payload, event: event, now: now))
+            notifications.update(hookRequests: store.updateHooks([hook], at: time()))
         }
         try observe("Notification", stamp: "1970-01-01T00:01:39Z")
         await settle()
@@ -89,6 +90,29 @@ struct NeedsYouNotificationsTests {
         #expect(store.sessions.first?.state == (tied ? .unknown : .turnEnded))
         await settle()
         #expect(center.added.count == 1)
+        #expect(center.removed.contains(identifier))
+    }
+
+    @Test func claudeRequestHoldsPastThirtySecondsAndClearsWhenSuperseded() async throws {
+        let (store, notifications, center, _) = make()
+        await notifications.start()
+        await notifications.setEnabled(true)
+        store.fail(.unavailable)
+        func observe(_ event: String, _ extra: [String: Any], at ms: Double) throws {
+            var raw: [String: Any] = ["session_id": "00000000-0000-4000-8000-0000000000c1", "hook_event_name": event, "cwd": "/w/app"]
+            raw.merge(extra) { $1 }
+            let hook = try #require(ClaudeHook.project(try JSONSerialization.data(withJSONObject: raw), event: event, now: ms))
+            notifications.update(hookRequests: store.updateHooks([hook], at: MonitorTime(wallMS: ms, continuousMS: 500 + ms - 100000)))
+        }
+        // Observed 45 s before the notification clock: a held request is still current.
+        try observe("Notification", ["notification_type": "permission_prompt"], at: 100000 - 45000)
+        await settle()
+        let identifier = try #require(center.added.first)
+        #expect(center.kinds == [.claudeInput])
+        #expect(notifications.shouldPresent(identifier: identifier))
+        try observe("PostToolUse", ["tool_name": "Bash"], at: 100000)
+        await settle()
+        #expect(store.sessions.first?.state == .working)
         #expect(center.removed.contains(identifier))
     }
 
@@ -147,7 +171,7 @@ struct NeedsYouNotificationsTests {
 
     @Test(arguments: [true, false])
     func queuedAlertCannotReviveAfterExpiryRecoveryBeforeTick(wholePacket: Bool) async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-expiry-" + UUID().uuidString)!
         var now = time(), opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center,
@@ -267,7 +291,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func currentClickConsumesTheAlertWithoutOpeningCodexOrRearmingIt() async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-current-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }
@@ -288,7 +312,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func staleClickOpensCurrentPulseWithExplanationAndForeignIDsDoNothing() async {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }
@@ -322,7 +346,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func macOSPermissionChangeRefreshesWhileAppRemainsInBackground() async {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-background-" + UUID().uuidString)!
         var now = time()
         center.permission = .denied
@@ -343,7 +367,7 @@ struct NeedsYouNotificationsTests {
     }
 
     @Test func testNotificationIsExplicitAndIndependentOfSessionAvailability() async throws {
-        let store = MonitorStore(), center = FakeAttentionCenter()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles), center = FakeAttentionCenter()
         let defaults = UserDefaults(suiteName: "needs-you-test-click-" + UUID().uuidString)!
         var opens = 0
         let notifications = NeedsYouNotifications(store: store, defaults: defaults, center: center, clock: { time() }) { opens += 1 }

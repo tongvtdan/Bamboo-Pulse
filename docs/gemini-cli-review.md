@@ -24,7 +24,7 @@ flowchart LR
 | Surface | Behavior to approve | Source |
 | --- | --- | --- |
 | Hook process | Reads at most 2 MiB plus one overflow byte for CLI frames. Returns neutral JSON for invalid input. Workspace hook timeout bounds the process. | [App entry point](../Sources/BambooPulse/App/BambooPulseApp.swift) |
-| Projection and transport | Requires matching event selector, UUID and whole timestamp. Sends a hashed ID, state and event time. Retains private socket permissions and owner lock. | [GeminiHook](../Sources/PulseCore/GeminiHook.swift) |
+| Projection and transport | Requires matching event selector, UUID and whole timestamp. Sends a hashed ID, state and event time. Retains private socket permissions and owner lock. | [HookEvent, formerly GeminiHook](../Sources/PulseCore/HookEvent.swift) |
 | JSON validation | CLI raises its own frame limit. Existing callers retain the 128 KiB default and duplicate-key checks. | [StrictJSON](../Sources/PulseCore/StrictJSON.swift) |
 | State and freshness | Rejects stale/future events, deduplicates identical events, invalidates equal-time conflicts, and recovers on newer evidence. State expires after 30 seconds and rows disappear after two minutes. | [MonitorStore](../Sources/PulseCore/MonitorStore.swift) |
 | Notifications | Uses existing user preference and macOS authorization. Fresh Gemini permission events work when Codex is unavailable. Resolution, conflict or expiry removes the banner. Notification text is fixed. | [NeedsYouNotifications](../Sources/BambooPulse/App/NeedsYouNotifications.swift) |

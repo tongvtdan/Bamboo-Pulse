@@ -4,15 +4,22 @@ struct MenuBarSummary: Equatable {
     let groups: [MenuBarStatusCount]
     let health: FeedHealth
     let isSynthetic: Bool
+    let hasHookRows: Bool
 
-    var isUnavailable: Bool { !isSynthetic && health != .monitoring }
+    /// Codex feed health is reported even while hook-observed rows are counted.
+    var codexUnavailable: Bool { !isSynthetic && health != .monitoring }
+    var isUnavailable: Bool { codexUnavailable && !hasHookRows }
 
-    init(states: [SessionState], health: FeedHealth, isSynthetic: Bool) {
+    /// `hookStates` are rows observed independently of the Codex feed.
+    init(states: [SessionState], health: FeedHealth, isSynthetic: Bool, hookStates: [SessionState] = []) {
         self.health = health
         self.isSynthetic = isSynthetic
-        if !isSynthetic && health != .monitoring {
+        hasHookRows = !isSynthetic && !hookStates.isEmpty
+        let counted = !isSynthetic && health != .monitoring ? hookStates : states
+        if !isSynthetic && health != .monitoring && hookStates.isEmpty {
             groups = []
         } else {
+            let states = counted
             let order: [SessionState] = [.needsAttention, .turnEnded, .working, .unknown]
             groups = order.compactMap { state in
                 let count = states.filter { $0 == state }.count
@@ -27,6 +34,7 @@ struct MenuBarSummary: Equatable {
             : "Bamboo Pulse."
         if isUnavailable { return "\(context) Status unknown." }
         if groups.isEmpty { return "\(context) No sessions observed." }
-        return context + " " + groups.map { "\($0.state.label): \($0.count)" }.joined(separator: ". ") + "."
+        let counts = context + " " + groups.map { "\($0.state.label): \($0.count)" }.joined(separator: ". ") + "."
+        return codexUnavailable ? counts + " Codex status unknown." : counts
     }
 }

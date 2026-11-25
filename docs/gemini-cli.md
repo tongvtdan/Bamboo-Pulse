@@ -36,7 +36,7 @@ flowchart LR
     Row -->|Fresh permission request and notifications enabled| Banner[Needs you banner]
 ```
 
-The hook sends a hashed session ID, event time and state. It discards prompts, responses, tool details and transcript paths. Pulse accepts CLI hook frames up to 2 MiB including the prompt and response. Larger frames are dropped. Conflicting events at the same millisecond show Unknown until newer evidence arrives. A quiet session becomes Unknown after 30 seconds and disappears after two minutes. Events while Pulse is closed are dropped. Remove the two named hooks and reload Gemini CLI to disconnect.
+The hook sends a hashed session ID, the time the hook ran and state. The Gemini CLI timestamp must be within 30 seconds of that time, so a slow hook launch is not dropped. It discards prompts, responses, tool details and transcript paths. Pulse accepts CLI hook frames up to 2 MiB including the prompt and response. Larger frames are dropped. Conflicting events at the same millisecond show Unknown until newer evidence arrives. A quiet session becomes Unknown after 30 seconds and disappears after two minutes. Events while Pulse is closed are dropped. Remove the two named hooks and reload Gemini CLI to disconnect.
 
 See the [Gemini CLI hook schema](https://geminicli.com/docs/hooks/reference/) and [agent-notifications event mapping](https://github.com/777genius/agent-notifications/blob/main/docs/gemini-notifications.md).
 

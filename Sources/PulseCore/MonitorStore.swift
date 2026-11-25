@@ -5,66 +5,176 @@ import Observation
 public final class MonitorStore {
     private var codexSessions: [Session] = []
     private var geminiSessions: [Session] = []
-    @ObservationIgnored private var geminiEvents: [String: GeminiHook] = [:]
+    @ObservationIgnored private var geminiEvents: [String: HookEvent] = [:]
     @ObservationIgnored private var latestGeminiClock: MonitorTime?
     @ObservationIgnored private var nextGeminiChange = Double.infinity
+    @ObservationIgnored private var endedClaude = Set<String>()
     private let geminiTitles: GeminiTitles
-    public var sessions: [Session] { codexSessions + geminiSessions }
-    public var displayHealth: FeedHealth { geminiSessions.isEmpty ? health : .monitoring }
+    @ObservationIgnored private let claudeReader: ClaudeTitleReader
+    @ObservationIgnored private var automaticTitles = [String: ClaudeTitleLookup.Snapshot]()
+    @ObservationIgnored private var titleRead: Task<[String: ClaudeTitleLookup.Snapshot], Never>?
+    @ObservationIgnored private var titleEpoch: UInt64 = 0
+    public private(set) var readsClaudeTitles = false
 
-    @discardableResult public func updateGemini(_ incoming: [GeminiHook], at time: MonitorTime) -> [String] {
+    public func setClaudeTitleAccess(_ enabled: Bool, at time: MonitorTime = .now) {
+        guard !isSynthetic, readsClaudeTitles != enabled else { return }
+        readsClaudeTitles = enabled
+        titleEpoch += 1
+        if !enabled {
+            titleRead?.cancel()
+            titleRead = nil
+            for key in Array(geminiEvents.keys) { geminiEvents[key]?.claudeTranscriptPath = nil }
+            automaticTitles.removeAll()
+            nextGeminiChange = 0
+            updateHooks([], at: time)
+        }
+    }
+
+    public func refreshClaudeTitles(clock: () -> MonitorTime = { .now }) async {
+        guard readsClaudeTitles, titleRead == nil else { return }
+        let epoch = titleEpoch
+        let paths = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+        guard !paths.isEmpty else { return }
+        let read = Task { [claudeReader, automaticTitles] in await claudeReader.read(paths, cached: automaticTitles) }
+        titleRead = read
+        let result = await read.value
+        guard titleEpoch == epoch else { return }
+        titleRead = nil
+        guard !Task.isCancelled, readsClaudeTitles else { return }
+        let active = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+        let titles = result.filter { active.contains($0.key) }
+        if titles != automaticTitles {
+            automaticTitles = titles
+            nextGeminiChange = 0
+            updateHooks([], at: clock())
+        }
+    }
+    public var sessions: [Session] { codexSessions + geminiSessions }
+    /// Hook-observed rows (Gemini and Claude Code) are independent of the Codex feed's health.
+    public var hookSessions: [Session] { geminiSessions }
+
+    /// Hook rows stay listed this long after their last observation.
+    public static let hookRetentionMS = 120000.0
+    /// Claude rows are retained longer, so a held Needs you or Turn ended stays visible.
+    public static let claudeRetentionMS = 600000.0
+    /// Working (and every Gemini state) becomes Unknown after this long without evidence.
+    public static let hookFreshMS = 30000.0
+
+    private static func retention(_ event: HookEvent) -> Double {
+        event.isClaude ? claudeRetentionMS : hookRetentionMS
+    }
+
+    /// Claude cannot leave Needs you or Turn ended without a new hook event, so those
+    /// states hold until superseded (or retention ends). Working still expires.
+    private static func freshWindow(_ event: HookEvent) -> Double {
+        event.isClaude && [.needsAttention, .turnEnded].contains(event.state) ? claudeRetentionMS : hookFreshMS
+    }
+
+    @discardableResult public func updateHooks(_ incoming: [HookEvent], at time: MonitorTime) -> [String] {
         guard !isSynthetic else { return [] }
         if let previous = latestGeminiClock, time.wallMS < previous.wallMS ||
             abs((time.wallMS - previous.wallMS) - (time.continuousMS - previous.continuousMS)) > 2500 {
-            resetGemini()
+            resetHooks()
         }
         latestGeminiClock = time
         guard !incoming.isEmpty || time.wallMS >= nextGeminiChange else { return [] }
         var requests = Set<String>()
-        geminiEvents = geminiEvents.filter { (0..<120000).contains(time.wallMS - $0.value.observed) }
-        for event in incoming {
+        geminiEvents = geminiEvents.filter { (0..<Self.retention($0.value)).contains(time.wallMS - $0.value.observed) }
+        endedClaude.formIntersection(geminiEvents.keys)
+        for var event in incoming {
             let age = time.wallMS - event.observed
             let previous = geminiEvents[event.id]
             guard event.valid, (0..<2500).contains(age),
                   event.observed > 0, event.observed >= (previous?.observed ?? 0),
                   previous != nil || geminiEvents.count < 128 else { continue }
+            if !readsClaudeTitles { event.claudeTranscriptPath = nil }
             if let previous, event.observed == previous.observed {
                 // Equal-time observations cannot resolve conflicting states or destinations.
-                if event.state != previous.state || event.destination != previous.destination {
-                    geminiEvents[event.id] = GeminiHook(id: event.id, state: .unknown, observed: event.observed)
+                if event.state != previous.state || event.destination != previous.destination
+                    || event.claudeDestination != previous.claudeDestination {
+                    let sharedTranscript = event.claudeTranscriptPath == previous.claudeTranscriptPath
+                        ? event.claudeTranscriptPath : nil
+                    geminiEvents[event.id] = HookEvent(id: event.id, state: .unknown, observed: event.observed,
+                                                       project: event.project ?? previous.project,
+                                                       title: previous.title ?? event.title,
+                                                       claudeTranscriptPath: sharedTranscript)
+                    endedClaude.remove(event.id)
+                } else if (previous.title == nil && event.title != nil)
+                    || (previous.claudeTranscriptPath == nil && event.claudeTranscriptPath != nil)
+                    || (previous.claudeDestination == nil && event.claudeDestination != nil) {
+                    var merged = previous
+                    merged.title = event.title ?? previous.title
+                    merged.claudeTranscriptPath = readsClaudeTitles
+                        ? (event.claudeTranscriptPath ?? previous.claudeTranscriptPath) : nil
+                    merged.claudeDestination = event.claudeDestination ?? previous.claudeDestination
+                    geminiEvents[event.id] = merged
                 }
                 continue
             }
+            // Tool and status hooks can omit metadata carried by an earlier hook.
+            if event.isClaude && event.state != .unknown {
+                event.title = event.title ?? previous?.title
+                if readsClaudeTitles {
+                    event.claudeTranscriptPath = event.claudeTranscriptPath ?? previous?.claudeTranscriptPath
+                }
+                event.claudeDestination = event.claudeDestination ?? previous?.claudeDestination
+            }
             if event.state != .unknown || previous != nil {
                 if event.state == .needsAttention {
-                    requests.insert("gemini:" + event.id)
+                    requests.insert(Self.rowID(event))
                 }
                 geminiEvents[event.id] = event
+                // A Claude session end is a tombstone: the row disappears until newer evidence.
+                if event.isClaude && event.state == .unknown { endedClaude.insert(event.id) }
+                else { endedClaude.remove(event.id) }
             }
+        }
+        if !automaticTitles.isEmpty {
+            let active = Set(geminiEvents.values.compactMap(\.claudeTranscriptPath))
+            automaticTitles = automaticTitles.filter { active.contains($0.key) }
         }
         nextGeminiChange = .infinity
         let titles = geminiTitles.lookup(geminiEvents.values.compactMap(\.destination))
-        let rows = geminiEvents.values.sorted { $0.id < $1.id }.map { event in
+        let rows = geminiEvents.values.sorted { $0.id < $1.id }.compactMap { event -> Session? in
             let age = time.wallMS - event.observed
+            nextGeminiChange = min(nextGeminiChange, event.observed + Self.retention(event))
+            guard !endedClaude.contains(event.id) else { return nil }
             let cli = event.id.hasPrefix("cli-")
-            let alias = String((cli ? event.id.dropFirst(4) : event.id[...]).prefix(8))
-            let fresh = age < 30000 && event.state != .unknown
-            nextGeminiChange = min(nextGeminiChange, event.observed + (fresh ? 30000 : 120000))
+            let digest = cli ? event.id.dropFirst(4) : event.isClaude ? event.id.dropFirst(7) : event.id[...]
+            let alias = String(digest.prefix(8))
+            let window = Self.freshWindow(event)
+            let fresh = age < window && event.state != .unknown
+            if fresh { nextGeminiChange = min(nextGeminiChange, event.observed + window) }
             let timing = fresh ? StatusTiming(startedContinuousMS: time.continuousMS - age,
-                                              validUntilContinuousMS: time.continuousMS - age + 30000,
+                                              validUntilContinuousMS: time.continuousMS - age + window,
                                               isLowerBound: false) : nil
-            return Session(id: "gemini:" + event.id, alias: alias, name: event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias),
+            let name: String
+            if event.isClaude {
+                name = event.title ?? event.claudeTranscriptPath.flatMap { automaticTitles[$0]?.title }
+                    ?? event.project.map { "Claude · " + $0 } ?? "Claude Code " + alias
+            } else { name = event.destination.flatMap { titles[$0.conversationID] } ?? ((cli ? "Gemini CLI " : "Gemini chat ") + alias) }
+            return Session(id: Self.rowID(event), alias: alias, name: name,
                            state: fresh ? event.state : .unknown, ageMS: age,
-                           remainingMS: max(0, 30000 - age), statusTiming: timing,
-                           observationContinuity: cli && fresh ? event.observed.bitPattern : nil,
-                           geminiDestination: fresh ? event.destination : nil)
+                           remainingMS: max(0, window - age), statusTiming: timing,
+                           observationContinuity: (cli || event.isClaude) && fresh ? event.observed.bitPattern : nil,
+                           geminiDestination: fresh ? event.destination : nil,
+                           claudeDestination: fresh ? event.claudeDestination : nil)
         }
         if rows != geminiSessions { geminiSessions = rows }
         return rows.filter { requests.contains($0.id) && $0.state == .needsAttention }.map(\.id)
     }
 
-    public func resetGemini() {
+    private static func rowID(_ event: HookEvent) -> String {
+        event.isClaude ? "claude:" + event.id.dropFirst(7) : "gemini:" + event.id
+    }
+
+    public func resetHooks() {
+        titleRead?.cancel()
+        titleRead = nil
+        titleEpoch += 1
+        automaticTitles.removeAll()
         geminiEvents.removeAll()
+        endedClaude.removeAll()
         geminiSessions = []
         latestGeminiClock = nil
         nextGeminiChange = .infinity
@@ -82,7 +192,9 @@ public final class MonitorStore {
     @ObservationIgnored private var ageFloor: Double = 0
     @ObservationIgnored private var continuitySequence: UInt64 = 0
 
-    public init(synthetic: Bool = false, geminiTitleDatabase: URL? = nil) {
+    public init(synthetic: Bool = false, geminiTitleDatabase: URL? = nil,
+                claudeProjects: URL = ClaudeTitleLookup.projects) {
+        claudeReader = ClaudeTitleReader(projects: claudeProjects)
         geminiTitles = GeminiTitles(database: geminiTitleDatabase ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".gemini/antigravity/conversation_summaries.db"))
         isSynthetic = synthetic
@@ -93,6 +205,7 @@ public final class MonitorStore {
                 Session(id: "sample-2", alias: "CX2", name: "Build", state: .working, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-3", alias: "CX3", name: "Documentation", state: .turnEnded, ageMS: 0, remainingMS: 0),
                 Session(id: "sample-4", alias: "CX4", name: "Review", state: .unknown, ageMS: 0, remainingMS: 0),
+                Session(id: "claude:sample-5", alias: "CL1", name: "Review offline sync", state: .working, ageMS: 0, remainingMS: 0),
             ]
         }
     }
@@ -101,7 +214,13 @@ public final class MonitorStore {
     public var observationGeneration: String? { generation }
     public var workingCount: Int { sessions.filter { $0.state == .working }.count }
     public var summary: String {
-        if displayHealth != .monitoring && displayHealth != .synthetic { return "Status unknown" }
+        if health != .monitoring && health != .synthetic {
+            // Keep the Codex outage visible next to independently observed hook rows.
+            guard !hookSessions.isEmpty else { return "Status unknown" }
+            let attention = hookSessions.filter { $0.state == .needsAttention }.count
+            let working = hookSessions.filter { $0.state == .working }.count
+            return "\(attention) needs you · \(working) working · Codex status unknown"
+        }
         if sessions.isEmpty { return "No sessions observed" }
         return "\(attentionCount) needs you · \(workingCount) working"
     }

@@ -12,8 +12,9 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
     private var driver: MonitorDriver?
     private var menuBar: MenuBarController?
     private var attention: NeedsYouNotifications?
+    private var claudeTitleTask: Task<Void, Never>?
     private var configuring = false
-    private var geminiSocket: GeminiHookSocket?
+    private var geminiSocket: HookSocket?
     private var observerProcess: Process?
     private let runtime = Bundle.main.url(forResource: "PulseRuntime", withExtension: nil)
     private let source = MonitoringSource.selected()
@@ -36,19 +37,29 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
         if !store.isSynthetic { UNUserNotificationCenter.current().delegate = attention }
         let packaged = runtime != nil && !store.isSynthetic && source == .standalone
         let feed = packaged ? CoordinatorFeed(path: "/tmp/bamboo-pulse-\(getuid())/feed.sock") : CoordinatorFeed()
-        if !store.isSynthetic { geminiSocket = GeminiHookSocket() }
+        if !store.isSynthetic {
+            geminiSocket = HookSocket()
+            store.setClaudeTitleAccess(UserDefaults.standard.bool(forKey: ClaudeTitleLookup.preferenceKey))
+            claudeTitleTask = Task { [store] in
+                while !Task.isCancelled {
+                    await store.refreshClaudeTitles()
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                }
+            }
+        }
         driver = MonitorDriver(store: store, feed: feed, onUpdate: { [weak self, weak attention] in
             var requests: [String] = []
             if let self, let socket = self.geminiSocket {
-                requests = self.store.updateGemini(socket.drain(), at: .now)
+                requests = self.store.updateHooks(socket.drain(), at: .now)
             }
-            attention?.update(geminiRequests: requests)
+            attention?.update(hookRequests: requests)
         })
+        let hookLookup: @MainActor (String) -> Session? = { [store] id in
+            store.updateHooks([], at: .now)
+            return store.sessions.first { $0.id == id }
+        }
         let navigation = SessionNavigationController(lookup: { try await feed.chatThreadID(for: $0) },
-            geminiLookup: { [store] id in
-                store.updateGemini([], at: .now)
-                return store.sessions.first { $0.id == id }
-            })
+            geminiLookup: hookLookup, claudeLookup: hookLookup)
         self.navigation = navigation
         settings = SettingsWindowController(store: store, preferences: preferences, attention: attention,
             manageSetup: runtime != nil && !store.isSynthetic ? { [weak self] in
@@ -56,8 +67,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
                 if self.source == .existing { self.manageExistingMonitoring() }
                 else { Task { await self.configureMonitoring(manage: true) } }
             } : nil,
-            usesExistingMonitoring: source == .existing,
-            manageGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGemini() })
+            usesExistingMonitoring: !store.isSynthetic && !packaged,
+            manageGlobalGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGlobalGemini() },
+            manageGemini: store.isSynthetic ? nil : { [weak self] in self?.manageGemini() },
+            manageClaude: store.isSynthetic ? nil : { [weak self] in self?.manageClaude() })
         menuBar = MenuBarController(store: store, preferences: preferences, navigation: navigation, attention: attention) { [weak self] in
             self?.settings?.present()
         }
@@ -137,19 +150,29 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
         do {
             var state = try await result("status", runtime: runtime)
             if manage && (state == "CONFIGURED" || state == "UPDATE_REQUIRED") {
+                let running = observerProcess?.isRunning == true
                 let alert = NSAlert()
-                alert.messageText = "Remove Codex monitoring?"
-                alert.informativeText = "Pulse will remove its own Codex hooks and shell startup block. Reopen Codex normally to finish disconnecting."
-                alert.addButton(withTitle: "Cancel")
+                alert.messageText = running ? "Remove Codex monitoring?" : "Codex monitoring is stopped"
+                let removal = "Removing monitoring deletes Pulse’s Codex hooks and shell startup block. Reopen Codex to finish disconnecting."
+                alert.informativeText = running ? removal : "You can retry from here. " + removal
+                let retry = state == "UPDATE_REQUIRED" ? "Review update…" : "Restart monitoring"
+                alert.addButton(withTitle: running ? "Cancel" : retry)
                 alert.addButton(withTitle: "Remove monitoring")
-                guard alert.runModal() == .alertSecondButtonReturn else { return }
-                guard try await result("remove", runtime: runtime) == "NOT_CONFIGURED" else {
-                    throw NSError(domain: "PulseSetup", code: 3, userInfo: [NSLocalizedDescriptionKey: "Removal stopped. The monitoring configuration could not be verified."])
+                if !running { alert.addButton(withTitle: "Cancel") }
+                switch alert.runModal() {
+                case .alertSecondButtonReturn:
+                    guard try await result("remove", runtime: runtime) == "NOT_CONFIGURED" else {
+                        throw NSError(domain: "PulseSetup", code: 3, userInfo: [NSLocalizedDescriptionKey: "Removal stopped. The monitoring configuration could not be verified."])
+                    }
+                    if let process = observerProcess {
+                        process.terminationHandler = nil
+                        if process.isRunning { process.terminate() }
+                    }
+                    observerProcess = nil
+                    return
+                case .alertFirstButtonReturn where !running: break
+                default: return
                 }
-                observerProcess?.terminationHandler = nil
-                observerProcess?.terminate()
-                observerProcess = nil
-                return
             }
             if state == "NOT_CONFIGURED" || state == "RECOVERY_REQUIRED" || state == "UPDATE_REQUIRED" {
                 let alert = NSAlert()
@@ -191,6 +214,42 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
             let alert = NSAlert(error: error)
             alert.runModal()
         }
+    }
+
+    private func manageGlobalGemini() {
+        do {
+            guard geminiSocket != nil, let binary = Bundle.main.executableURL else {
+                throw NSError(domain: "Gemini", code: 1, userInfo: [NSLocalizedDescriptionKey: "Close other live copies of Pulse and reopen this one."])
+            }
+            let config = GeminiGlobalHooks(home: FileManager.default.homeDirectoryForCurrentUser, executable: binary)
+            let installed = try config.isInstalled()
+            let alert = NSAlert()
+            alert.messageText = installed ? "Disable Gemini monitoring across projects?" : "Monitor Gemini across projects?"
+            alert.informativeText = installed
+                ? "Remove the global Pulse hooks for Antigravity IDE and Gemini CLI."
+                : "Add hooks to your Antigravity and Gemini CLI user settings. Pulse receives local session activity and an IDE navigation target. Prompts and replies are discarded."
+            alert.addButton(withTitle: installed ? "Disable" : "Enable")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { try config.setEnabled(!installed) }
+        } catch { NSAlert(error: error).runModal() }
+    }
+
+    private func manageClaude() {
+        do {
+            guard geminiSocket != nil, let binary = Bundle.main.executableURL else {
+                throw NSError(domain: "Claude", code: 1, userInfo: [NSLocalizedDescriptionKey: "Close other live copies of Pulse and reopen this one."])
+            }
+            let config = ClaudeCodeHooks(home: FileManager.default.homeDirectoryForCurrentUser, executable: binary)
+            let installed = try config.isInstalled()
+            let alert = NSAlert()
+            alert.messageText = installed ? "Disable Claude Code monitoring?" : "Monitor Claude Code?"
+            alert.informativeText = installed
+                ? "Remove the Pulse hooks from " + config.settings.path + ". Sessions already running keep them until restarted."
+                : "Pulse adds hooks to " + config.settings.path + " for every project. Each hook sends Pulse a hashed session ID, a local Claude navigation target, the session state, the project folder name and the session title when available. Automatic title lookup has a separate opt-in in Settings. Start new Claude Code sessions, then review the hooks with /hooks. Keep Pulse at its current location."
+            alert.addButton(withTitle: installed ? "Disable" : "Enable")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { try config.setEnabled(!installed) }
+        } catch { NSAlert(error: error).runModal() }
     }
 
     private func manageGemini() {
@@ -240,10 +299,10 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func willSleep() {
         driver?.stop()
         geminiSocket = nil
-        store.resetGemini()
+        store.resetHooks()
     }
     @objc private func didWake() {
-        if !store.isSynthetic { geminiSocket = GeminiHookSocket() }
+        if !store.isSynthetic { geminiSocket = HookSocket() }
         driver?.start()
     }
 
@@ -252,6 +311,7 @@ final class PulseAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        claudeTitleTask?.cancel()
         driver?.stop()
         observerProcess?.terminationHandler = nil
         if observerProcess?.isRunning == true { observerProcess?.terminate() }

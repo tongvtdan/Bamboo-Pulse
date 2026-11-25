@@ -5,7 +5,7 @@ import Testing
 @Suite("Coverage and recovery") @MainActor
 struct MonitoringStatusTests {
     @Test func freshUnknownStatusDoesNotImplyUpdatesAreOutOfDate() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row("UNKNOWN")])), at: time(), epoch: 0)
         let status = MonitoringStatus(store: store)
         #expect(store.health == .monitoring)
@@ -16,7 +16,7 @@ struct MonitoringStatusTests {
     }
 
     @Test func emptyIsObservedCoverageNotGlobalAbsence() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [])), at: time(), epoch: 0)
         let status = MonitoringStatus(store: store)
         #expect(status.headline == "No sessions observed")
@@ -27,7 +27,7 @@ struct MonitoringStatusTests {
     }
 
     @Test func healthySessionsHaveNoRecoveryAdviceAndUnknownStaysExplicit() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: [row(remaining: 300)])), at: time(), epoch: 0)
         let before = MonitoringStatus(store: store)
         #expect(before.headline == "Connected")
@@ -43,7 +43,7 @@ struct MonitoringStatusTests {
     }
 
     @Test func connectingAndProducerUnavailableNeverClaimZeroSessions() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         let connecting = MonitoringStatus(store: store)
         #expect(connecting.headline == "Connecting…")
         #expect(connecting.recovery == nil)
@@ -59,7 +59,7 @@ struct MonitoringStatusTests {
     }
 
     @Test func rejectedObservationDoesNotDiagnoseVersionAndRecoversOnlyOnAcceptedEvidence() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(), at: time(), epoch: 0)
         var bad = packet(sequence: 2)
         bad["version"] = 2
@@ -78,7 +78,7 @@ struct MonitoringStatusTests {
 
     @Test(arguments: [false, true])
     func expiryWithAndWithoutRetainedRowsIsNotEmptyCoverage(_ hasRows: Bool) throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(packet(rows: hasRows ? [row()] : [])), at: time(), epoch: 0)
         store.refresh(at: time(2000))
         let status = MonitoringStatus(store: store)
@@ -91,13 +91,15 @@ struct MonitoringStatusTests {
     }
 
     @Test func transportLossDoesNotReportRetainedInventoryAsCurrent() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         store.receive(try data(), at: time(), epoch: 0)
         store.fail(.unavailable)
         let status = MonitoringStatus(store: store)
         #expect(status.inventory == "1 previous session · status unknown")
         #expect(status.headline == "Connection unavailable")
         #expect(status.recovery?.contains("automatically") == true)
+        let external = MonitoringStatus(store: store, usesExistingMonitoring: true)
+        #expect(external.recovery?.contains("existing monitoring service") == true)
     }
 
     @Test func previewCannotSuggestLiveSetupSucceeded() throws {
@@ -105,14 +107,14 @@ struct MonitoringStatusTests {
         store.receive(try data(), at: time(), epoch: 0)
         let status = MonitoringStatus(store: store)
         #expect(status.headline == "Demo mode")
-        #expect(status.inventory == "4 sample sessions")
+        #expect(status.inventory == "5 sample sessions")
         #expect(status.recovery == nil)
         #expect(status.detail.contains("not your live activity"))
         #expect(status.showsPopoverGuidance)
     }
 
     @Test func guidanceNeverCopiesSensitiveSessionMetadata() throws {
-        let store = MonitorStore()
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
         var privateRow = row()
         privateRow["name"] = "Private project title /Users/private"
         store.receive(try data(packet(rows: [privateRow])), at: time(), epoch: 0)
@@ -125,5 +127,20 @@ struct MonitoringStatusTests {
             #expect(!copy.contains(store.sessions[0].id))
             #expect(status.coverage.contains("supported Codex sessions"))
         }
+    }
+
+    @Test func staleCodexKeepsRecoveryGuidanceWhileHookRowsExist() throws {
+        let store = MonitorStore(geminiTitleDatabase: Fixtures.noTitles)
+        store.receive(try data(), at: time(), epoch: 0)
+        let hook = MonitorTime(wallMS: 100000, continuousMS: 500)
+        let event = try JSONDecoder().decode(HookEvent.self, from: JSONSerialization.data(withJSONObject:
+            ["id": "cli-" + String(repeating: "c", count: 32), "state": "TURN_ENDED", "observed": 99000]))
+        store.updateHooks([event], at: hook)
+        store.fail(.stale)
+        let status = MonitoringStatus(store: store)
+        #expect(status.headline == "Updates paused")
+        #expect(status.recovery == "Pulse will try again automatically.")
+        #expect(status.inventory.contains("1 hook session observed"))
+        #expect(store.summary.hasSuffix("Codex status unknown"))
     }
 }

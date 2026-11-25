@@ -8,10 +8,12 @@ struct SettingsView: View {
 
     var manageSetup: (() -> Void)? = nil
     var usesExistingMonitoring = false
+    var manageGlobalGemini: (() -> Void)? = nil
     var manageGemini: (() -> Void)? = nil
+    var manageClaude: (() -> Void)? = nil
 
     var body: some View {
-        let status = MonitoringStatus(store: store)
+        let status = MonitoringStatus(store: store, usesExistingMonitoring: usesExistingMonitoring)
         Form {
             Section("Bamboo Pulse") {
                 LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Unknown")
@@ -54,7 +56,19 @@ struct SettingsView: View {
                     Text("Using existing local monitoring.").foregroundStyle(.secondary)
                 }
                 if let manageSetup { Button("Manage monitoring…", action: manageSetup) }
+                if let manageGlobalGemini { Button("Monitor Gemini across projects", action: manageGlobalGemini) }
                 if let manageGemini { Button("Gemini in Antigravity IDE…", action: manageGemini) }
+                if let manageClaude {
+                    Button("Monitor Claude Code", action: manageClaude)
+                    Toggle("Show Claude’s automatic chat titles", isOn: Binding(
+                        get: { store.readsClaudeTitles },
+                        set: { enabled in
+                            UserDefaults.standard.set(enabled, forKey: ClaudeTitleLookup.preferenceKey)
+                            store.setClaudeTitleAccess(enabled)
+                        }))
+                    Text("Reads title records from each observed session’s local transcript. Titles stay in memory.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 LabeledContent(status.headline, value: status.inventory)
                 if let recovery = status.recovery {
                     Text(status.detail).foregroundStyle(.secondary)

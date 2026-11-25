@@ -37,3 +37,8 @@ actor SuspendedFeed: NowFeed {
     func complete(_ index: Int, with bytes: Data) { pending.removeValue(forKey: index)?.resume(returning: bytes) }
     func fail(_ index: Int, with error: FeedError) { pending.removeValue(forKey: index)?.resume(throwing: error) }
 }
+
+/// Tests never read the user's Antigravity title database.
+enum Fixtures {
+    static let noTitles = URL(fileURLWithPath: "/nonexistent/bamboo-pulse-tests/conversation_summaries.db")
+}

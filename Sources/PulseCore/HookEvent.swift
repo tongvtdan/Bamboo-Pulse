@@ -3,6 +3,16 @@ import CryptoKit
 import Darwin
 import Foundation
 
+// Foundation spells the macOS temporary directory /tmp; IDE events may use /private/tmp.
+private func temporaryDirectoryAlias(_ path: String) -> String {
+    path.hasPrefix("/private/tmp/") ? String(path.dropFirst("/private".count)) : path
+}
+
+// Compare workspace paths the same way on both sides: symlinks resolved, /private/tmp aliased.
+func comparableWorkspace(_ path: String) -> String {
+    temporaryDirectoryAlias(URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path)
+}
+
 /// A local navigation target carried only by IDE events and retained in memory.
 public struct GeminiDestination: Codable, Equatable, Sendable {
     public let conversationID: String
@@ -18,7 +28,7 @@ public struct GeminiDestination: Codable, Equatable, Sendable {
         guard UUID(uuidString: conversationID)?.uuidString.lowercased() == conversationID,
               workspace.hasPrefix("/"), workspace.utf8.count <= 1024,
               !workspace.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
-              URL(fileURLWithPath: workspace).standardizedFileURL.path == workspace else { return nil }
+              temporaryDirectoryAlias(URL(fileURLWithPath: workspace).standardizedFileURL.path) == temporaryDirectoryAlias(workspace) else { return nil }
         var parts = URLComponents()
         parts.scheme = "antigravity-ide"
         parts.host = "google.google-antigravity"
@@ -29,27 +39,81 @@ public struct GeminiDestination: Codable, Equatable, Sendable {
     }
 }
 
+/// A local navigation target carried by Claude Code hooks and retained in memory.
+public struct ClaudeDestination: Codable, Equatable, Sendable {
+    public let sessionID: String
+
+    public init(sessionID: String) {
+        self.sessionID = sessionID
+    }
+
+    public var hookID: String? {
+        guard sessionID.count == 36, let uuid = UUID(uuidString: sessionID),
+              uuid.uuidString.lowercased() == sessionID else { return nil }
+        return ClaudeTitleLookup.hookID(uuid)
+    }
+
+    public var rowID: String? {
+        hookID.map { "claude:" + $0.dropFirst(7) }
+    }
+
+    public var url: URL? {
+        guard hookID != nil else { return nil }
+        var parts = URLComponents()
+        parts.scheme = "claude"
+        parts.host = "resume"
+        parts.queryItems = [URLQueryItem(name: "session", value: sessionID)]
+        return parts.url
+    }
+}
+
 /// Reduces an IDE hook to a provider-scoped pseudonym and an observed state.
 /// Never opens transcriptPath or sends the incoming JSON to the monitor.
-public struct GeminiHook: Codable, Equatable {
+public struct HookEvent: Codable, Equatable {
     let id: String
     let state: SessionState
     let observed: Double
     var destination: GeminiDestination? = nil
+    /// Claude Code only: the working directory's last path component, for the row name.
+    var project: String? = nil
 
-    public static func project(_ data: Data, event: String, workspace: String, home: String, now: Double) -> Self? {
+    /// Optional display metadata from a named Claude Code session.
+    var title: String? = nil
+
+    var claudeTranscriptPath: String? = nil
+
+    var claudeDestination: ClaudeDestination? = nil
+
+    static func displayableTitle(_ title: String) -> Bool {
+        !title.isEmpty && title.utf8.count <= 1024
+            && title == title.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !title.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
+
+    /// A folder name safe to display; never a path.
+    static func displayableProject(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 80 && value != "." && value != ".." && !value.contains("/")
+            && !value.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) || CharacterSet.newlines.contains($0) }
+    }
+
+    public static func project(_ data: Data, event: String, workspace: String? = nil, home: String, now: Double) -> Self? {
         guard ["PreInvocation", "Stop"].contains(event),
               let object = try? StrictJSON.object(data) as? [String: Any],
               let conversation = object["conversationId"] as? String,
               UUID(uuidString: conversation)?.uuidString.lowercased() == conversation,
               let model = object["modelName"] as? String, model.utf8.count <= 100,
-              workspace.hasPrefix("/"), let paths = object["workspacePaths"] as? [String],
-              paths.contains(workspace), let transcript = object["transcriptPath"] as? String
+              let paths = object["workspacePaths"] as? [String], !paths.isEmpty,
+              // Without a configured workspace (global hooks), a multi-root workspace uses its first root.
+              let workspace = workspace.map(comparableWorkspace).flatMap({ wanted in
+                  paths.first { comparableWorkspace($0) == wanted } }) ?? (workspace == nil ? paths.first : nil),
+              let transcript = object["transcriptPath"] as? String
         else { return nil }
         let log = "/brain/" + conversation + "/.system_generated/logs/"
-        let documented = home + "/.gemini/antigravity-ide" + log + "transcript.jsonl"
-        let observed = home + "/.gemini/antigravity" + log + "transcript_full.jsonl"
-        guard transcript == documented || transcript == observed else { return nil }
+        let profile = temporaryDirectoryAlias(home)
+        let documented = profile + "/.gemini/antigravity-ide" + log + "transcript.jsonl"
+        let observed = profile + "/.gemini/antigravity" + log + "transcript_full.jsonl"
+        let source = temporaryDirectoryAlias(transcript)
+        guard source == documented || source == observed else { return nil }
         let id = SHA256.hash(data: Data(("gemini-ide/" + conversation).utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
         let gemini = model.lowercased().wholeMatch(of: /^gemini[- ][a-z0-9][a-z0-9 ._()-]*$/) != nil
@@ -67,7 +131,11 @@ public struct GeminiHook: Codable, Equatable {
     // CLI frames also carry the prompt and model response.
     public static let cliFrameLimit = 2 * 1024 * 1024
 
-    public static func projectCLI(_ data: Data, event: String) -> Self? {
+    /// Maximum disagreement between the CLI payload timestamp and the hook process clock.
+    public static let cliClockSkewMS = 30000.0
+
+    /// `now` is the hook process's clock; launch delay never ages the event out.
+    public static func projectCLI(_ data: Data, event: String, now: Double) -> Self? {
         guard let object = try? StrictJSON.object(data, byteLimit: cliFrameLimit) as? [String: Any],
               object["hook_event_name"] as? String == event,
               let session = object["session_id"] as? String,
@@ -79,7 +147,8 @@ public struct GeminiHook: Codable, Equatable {
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = stamp.contains(".") ? "yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
         formatter.isLenient = false
-        guard let date = formatter.date(from: stamp) else { return nil }
+        guard let date = formatter.date(from: stamp), now.isFinite,
+              abs(now - date.timeIntervalSince1970 * 1000) <= cliClockSkewMS else { return nil }
         let state: SessionState
         switch event {
         case "AfterAgent": state = .turnEnded
@@ -88,22 +157,36 @@ public struct GeminiHook: Codable, Equatable {
         }
         let digest = SHA256.hash(data: Data(("gemini-cli/" + uuid.uuidString).utf8)).prefix(16)
             .map { String(format: "%02x", $0) }.joined()
-        return Self(id: "cli-" + digest, state: state, observed: date.timeIntervalSince1970 * 1000)
+        return Self(id: "cli-" + digest, state: state, observed: now)
     }
+
+    var isClaude: Bool { id.hasPrefix("claude-") }
 
     var valid: Bool {
         let cli = id.hasPrefix("cli-")
-        let digest = cli ? id.dropFirst(4) : id[...]
-        let states: [SessionState] = cli ? [.turnEnded, .needsAttention] : [.working, .turnEnded, .unknown]
-        return digest.utf8.count == 32 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-            && states.contains(state) && observed.isFinite
+        let digest = cli ? id.dropFirst(4) : isClaude ? id.dropFirst(7) : id[...]
+        let states: [SessionState] = isClaude ? [.working, .needsAttention, .turnEnded, .unknown]
+            : cli ? [.turnEnded, .needsAttention] : [.working, .turnEnded, .unknown]
+        let hex = digest.utf8.count == 32 && digest.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+        guard hex, states.contains(state), observed.isFinite else { return false }
+        if isClaude {
+            if let path = claudeTranscriptPath {
+                guard let uuid = ClaudeTitleLookup.session(in: path), ClaudeTitleLookup.hookID(uuid) == id else { return false }
+            }
+            if let destination = claudeDestination {
+                guard state != .unknown, destination.hookID == id, destination.url != nil else { return false }
+            }
+            return destination == nil && (project.map(Self.displayableProject) ?? true)
+                && (title.map(Self.displayableTitle) ?? true)
+        }
+        return project == nil && title == nil && claudeTranscriptPath == nil && claudeDestination == nil
             && (destination == nil || (!cli && state != .unknown && destination?.sessionID == "gemini:" + id && destination?.url != nil))
     }
 }
 
 /// A private, nonblocking datagram endpoint. Dropped hooks cannot stall the IDE.
 /// Only the live app holds the lock; crash leftovers are recovered under that lock.
-public final class GeminiHookSocket {
+public final class HookSocket {
     private let fd: Int32
     private let lock: Int32
     private let path: String
@@ -127,7 +210,7 @@ public final class GeminiHookSocket {
         }
     }
 
-    public init?(directory: String = GeminiHookSocket.directory) {
+    public init?(directory: String = HookSocket.directory) {
         guard mkdir(directory, 0o700) == 0 || errno == EEXIST,
               Self.privateNode(directory, S_IFDIR, 0o700) else { return nil }
         let lockPath = directory + "/owner.lock"
@@ -147,7 +230,7 @@ public final class GeminiHookSocket {
         self.lock = lock
     }
 
-    public static func send(_ event: GeminiHook, directory: String = directory) {
+    public static func send(_ event: HookEvent, directory: String = directory) {
         let path = directory + "/events.sock"
         guard event.valid, privateNode(directory, S_IFDIR, 0o700), privateNode(path, S_IFSOCK, 0o600),
               let data = try? JSONEncoder().encode(event), data.count <= packetLimit else { return }
@@ -159,8 +242,8 @@ public final class GeminiHookSocket {
         }
     }
 
-    public func drain() -> [GeminiHook] {
-        var events = [GeminiHook]()
+    public func drain() -> [HookEvent] {
+        var events = [HookEvent]()
         var buffer = [UInt8](repeating: 0, count: Self.packetLimit + 1)
         for _ in 0..<128 {
             let size = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
@@ -168,11 +251,15 @@ public final class GeminiHookSocket {
             guard size > 0, size <= Self.packetLimit else { continue }
             let data = Data(buffer.prefix(size))
             guard let fields = try? StrictJSON.object(data) as? [String: Any],
-                  Set(fields.keys).subtracting(["destination"]) == ["id", "state", "observed"],
-                  let event = try? JSONDecoder().decode(GeminiHook.self, from: data), event.valid else { continue }
+                  Set(fields.keys).subtracting(["destination", "project", "title", "claudeTranscriptPath", "claudeDestination"]) == ["id", "state", "observed"],
+                  let event = try? JSONDecoder().decode(HookEvent.self, from: data), event.valid else { continue }
             if let target = fields["destination"], !(target is NSNull) {
                 guard let target = target as? [String: Any],
                       Set(target.keys) == ["conversationID", "workspace"] else { continue }
+            }
+            if let target = fields["claudeDestination"], !(target is NSNull) {
+                guard let target = target as? [String: Any],
+                      Set(target.keys) == ["sessionID"] else { continue }
             }
             events.append(event)
         }
